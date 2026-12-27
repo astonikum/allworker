@@ -1,0 +1,20 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci && npm test
+      - run: npm run image
+      - name: Check sandbox
+        run: |
+          docker run -d --name smoke --cap-drop ALL --security-opt no-new-privileges -v smoke:/work allworker:local
+          docker exec smoke sh -ec 'touch test && git init && gh --version && codex --version && claude --version && python3 --version && scrot /work/test.png && test -s test.png'

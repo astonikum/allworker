@@ -1,0 +1,1 @@
+{"name":"allworker","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"start":"node server.js","test":"node --test","image":"docker build -t allworker:local ."},"dependencies":{"@fontsource-variable/onest":"^6.0.1","lucide":"^1.96.0"}}
