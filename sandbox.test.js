@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { setTimeout as wait } from "node:timers/promises";
+import { docker } from "./worker.js";
+
+test(
+  "sandbox handles chat, failover, corrections, checks, attachments and FIFO",
+  { skip: !process.env.AW_SANDBOX_TEST, timeout: 60000 },
+  async (t) => {
+    const dir = mkdtempSync(tmpdir() + "/aw-");
+    const proc = spawn(process.execPath, ["server.js"], {
+      env: { ...process.env, PORT: "4399", AW_DATA: dir, AW_PASSWORD: "test" },
+    });
+    proc.stderr.pipe(process.stderr);
+    t.after(() => {
+      proc.kill();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await once(proc.stdout, "data");
+    let cookie = "",
+      project;
+    async function api(op, b = {}) {
+      const res = await fetch("http://127.0.0.1:4399/api", {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: JSON.stringify({ op, project, ...b }),
+      });
+      if (op === "login") cookie = res.headers.get("set-cookie").split(";")[0];
+      const data = await res.json();
+      assert.equal(res.status, 200, data.error);
+      return data;
+    }
+    await api("login", { password: "test" });
+    project = (await api("project", { name: "Test" })).id;
+    const box = "aw-" + project;
+    t.after(async () => {
+      await docker(["rm", "-f", box]);
+      await docker(["volume", "rm", box]);
+    });
+    let seen = false;
+    const mock = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const { messages } = JSON.parse(Buffer.concat(chunks));
+      if (req.url === "/limited") {
+        res.writeHead(429);
+        return res.end();
+      }
+      const prompt = messages[1].content;
+      if (prompt.includes("WAIT") && !prompt.includes("CORRECTED")) {
+        seen = true;
+        return;
+      }
+      const message =
+        messages.at(-1).role === "tool"
+          ? { content: "DONE: ok" }
+          : {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                {
+                  id: "one",
+                  type: "function",
+                  function: {
+                    name: "shell",
+                    arguments: JSON.stringify({
+                      command: "cp input.txt output.txt",
+                    }),
+                  },
+                },
+              ],
+            };
+      res.end(JSON.stringify({ choices: [{ message }] }));
+    });
+    await new Promise((ok) => mock.listen(0, "127.0.0.1", ok));
+    t.after(() => {
+      mock.closeAllConnections();
+      mock.close();
+    });
+    for (const name of ["limited", "available"])
+      await api("agent", {
+        name,
+        type: "api",
+        model: "test",
+        url: "http://127.0.0.1:" + mock.address().port + "/" + name,
+      });
+    const data = Buffer.from("attachment").toString("base64");
+    await api("upload", { name: "input.txt", data });
+    await api("settings", { test: "test -f output.txt" });
+    await api("task", { text: "WAIT" });
+    await api("task", { text: "SECOND" });
+    async function until(fn) {
+      for (let i = 0; i < 100; i++) {
+        const s = await api("state");
+        if (fn(s)) return s;
+        await wait(250);
+      }
+      throw Error(JSON.stringify(await api("state")));
+    }
+    const s = await until(() => seen);
+    assert.ok(s.agents[0].until > Date.now());
+    const [first, second] = s.projects[0].jobs;
+    assert.equal(second.status, "queued");
+    await api("correct", { job: first.id, text: "CORRECTED" });
+    await until((s) => s.projects[0].jobs.every((j) => j.status === "done"));
+    assert.equal((await api("file", { name: "./output.txt" })).trim(), data);
+  },
+);

@@ -1,0 +1,369 @@
+import http from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { docker, run, provision, pick, execute } from "./worker.js";
+process.umask(0o077);
+const dir = process.env.AW_DATA || "data";
+mkdirSync(dir, { recursive: true });
+const db = new DatabaseSync(dir + "/state.db");
+db.exec("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, body TEXT)");
+const state = JSON.parse(
+  db.prepare("SELECT body FROM state").get()?.body || "null",
+) || { projects: [], agents: [] };
+const { projects, agents } = state;
+const save = () =>
+  db
+    .prepare("INSERT OR REPLACE INTO state VALUES(1,?)")
+    .run(JSON.stringify(state));
+const active = new Map(),
+  resetting = new Set();
+const password = process.env.AW_PASSWORD || randomBytes(24).toString("hex");
+let cookie = "aw=" + randomUUID();
+const port = Number(process.env.PORT || 4310);
+const check = (ok, message = "Некорректный запрос") => {
+  if (!ok) throw Error(message);
+};
+const str = (v, max = 100) => {
+  check(
+    typeof v === "string" && v.trim() && v.length <= max && !v.includes("\0"),
+  );
+  return v.trim();
+};
+const hash = (s) => createHash("sha256").update(s).digest("hex");
+const stamp = () => Date.now();
+for (const p of projects)
+  for (const j of p.jobs)
+    if (j.status === "running") {
+      j.status = "failed";
+      j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
+    }
+save();
+async function work(p, j, a) {
+  const ctrl = new AbortController();
+  active.set(p.id, ctrl);
+  j.status = "running";
+  j.agent = a.name;
+  a.last = stamp();
+  j.attempts++;
+  const log = (s) => {
+    j.events.push(s);
+    save();
+  };
+  log(a.name + " · попытка " + j.attempts);
+  try {
+    let result = await execute(a, p, j, ctrl.signal, log);
+    if (ctrl.signal.aborted) return;
+    if (/^QUESTION:/i.test(result)) {
+      j.status = "question";
+      j.answer = result.slice(9);
+      return;
+    }
+    if (!/^(CONTINUE|DONE):/i.test(result))
+      result = "CONTINUE: Verify completion and use required format. " + result;
+    if (!/^CONTINUE:/i.test(result) && p.test) {
+      log("Проверка · " + p.test);
+      try {
+        await run(
+          p,
+          ["timeout", "120", "bash", "-lc", p.test],
+          undefined,
+          ctrl.signal,
+        );
+        log("Проверка пройдена");
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        result = "CONTINUE: Check failed: " + e.message;
+        log("Проверка не пройдена");
+      }
+    }
+    if (ctrl.signal.aborted) return;
+    if (/^CONTINUE:/i.test(result)) {
+      j.notes += "\n" + result;
+      j.answer = result;
+      j.status = j.attempts < 4 ? "queued" : "failed";
+    } else {
+      j.answer = result.replace(/^DONE:\s*/i, "");
+      j.status = "done";
+    }
+  } catch (e) {
+    if (ctrl.signal.aborted) return;
+    if (
+      /\b429\b|rate.limit|usage.limit|quota exceeded|out of extra usage/i.test(
+        e.message,
+      )
+    ) {
+      a.until = stamp() + Math.min(86400, e.delay > 0 ? e.delay : 300) * 1000;
+      log(a.name + " · лимит до " + new Date(a.until).toISOString());
+      j.status = j.attempts < 4 ? "queued" : "failed";
+      j.answer = "Лимит провайдера";
+    } else {
+      j.status = "failed";
+      j.answer = e.message;
+    }
+  } finally {
+    active.delete(p.id);
+    save();
+  }
+}
+function tick() {
+  const busy = new Set(
+    projects.flatMap((p) =>
+      p.jobs.filter((j) => j.status === "running").map((j) => j.worker),
+    ),
+  );
+  for (const p of projects) {
+    if (active.has(p.id) || resetting.has(p.id)) continue;
+    const j = p.jobs.find((j) => ["queued", "question"].includes(j.status));
+    if (j?.status !== "queued") continue;
+    const a = pick(agents, j, busy);
+    if (a) {
+      delete j.preferred;
+      busy.add(a.id);
+      j.worker = a.id;
+      void work(p, j, a);
+    }
+  }
+}
+setInterval(tick, 1500);
+async function reset(p, j) {
+  resetting.add(p.id);
+  active.get(p.id)?.abort();
+  save();
+  try {
+    await docker(["restart", p.box]);
+  } catch (e) {
+    j.status = "failed";
+    j.answer = e.message;
+    save();
+    throw e;
+  } finally {
+    resetting.delete(p.id);
+  }
+}
+async function action(b) {
+  if (b.op === "state")
+    return { projects, agents: agents.map(({ key, ...a }) => a) };
+  if (b.op === "project") {
+    const id = randomUUID();
+    const p = {
+      id,
+      name: str(b.name, 60),
+      box: "aw-" + id,
+      rules: "",
+      test: "",
+      jobs: [],
+    };
+    await provision(p);
+    projects.unshift(p);
+    return { id };
+  }
+  if (b.op === "agent") {
+    check(["api", "codex", "claude"].includes(b.type));
+    const a = {
+      id: randomUUID(),
+      name: str(b.name, 50),
+      type: b.type,
+      model: b.model ? str(b.model) : "",
+      enabled: true,
+      last: 0,
+      until: 0,
+    };
+    if (a.type === "api") {
+      const u = new URL(str(b.url, 1024));
+      check(
+        a.model &&
+          !u.username &&
+          !u.password &&
+          (u.protocol === "https:" ||
+            (u.protocol === "http:" &&
+              ["127.0.0.1", "localhost"].includes(u.hostname))),
+        "Укажите модель и HTTPS или локальный HTTP",
+      );
+      a.url = u.href;
+      a.key = b.key ? str(b.key, 4096) : "";
+    }
+    agents.push(a);
+    return;
+  }
+  const a = agents.find((a) => a.id === b.agent);
+  if (b.op === "toggle") {
+    check(a);
+    a.enabled = !a.enabled;
+    return;
+  }
+  const p = projects.find((p) => p.id === b.project);
+  check(p);
+  if (b.op === "settings") {
+    const rules = b.rules ? str(b.rules, 8000) : "",
+      test = b.test ? str(b.test, 500) : "";
+    check(!active.has(p.id), "Дождитесь завершения задачи");
+    Object.assign(p, { rules, test });
+    return;
+  }
+  if (b.op === "task") {
+    check(!b.agent || a);
+    p.jobs.push({
+      id: randomUUID(),
+      time: stamp(),
+      text: str(b.text, 16000),
+      target: a?.id,
+      status: "queued",
+      notes: "",
+      events: [],
+      answer: "",
+      attempts: 0,
+    });
+    return;
+  }
+  if (["files", "file", "upload"].includes(b.op)) {
+    const name = b.name ?? ".";
+    check(
+      typeof name === "string" &&
+        name.length <= 4096 &&
+        !name.startsWith("/") &&
+        !name.includes("\0") &&
+        !name.split("/").includes(".."),
+    );
+    const data = b.op === "upload" ? str(b.data, 16000000) : undefined;
+    const result = await run(
+      p,
+      ["python3", "-c", readFileSync("files.py", "utf8"), b.op, name],
+      data,
+    );
+    return b.op === "files" ? JSON.parse(result) : result;
+  }
+  if (b.op === "github") {
+    await run(
+      p,
+      ["gh", "auth", "login", "--hostname", "github.com", "--with-token"],
+      str(b.key, 1024),
+    );
+    await run(p, ["gh", "auth", "setup-git"]);
+    p.github = true;
+    return;
+  }
+  const j = p.jobs.find((x) => x.id === b.job);
+  check(j);
+  check(!resetting.has(p.id), "Контейнер перезапускается");
+  if (
+    b.op === "correct" &&
+    ["running", "question", "queued"].includes(j.status)
+  ) {
+    check(
+      j ===
+        p.jobs.find((x) =>
+          ["running", "question", "queued"].includes(x.status),
+        ),
+      "Текущая задача изменилась",
+    );
+    const message = str(b.text, 4000);
+    j.notes += "\n" + j.answer + "\nUser correction: " + message;
+    j.events.push("Корректировка · " + message);
+    const running = j.status === "running";
+    if (running) j.preferred = j.worker;
+    j.status = "queued";
+    j.attempts = 0;
+    j.answer = "";
+    if (running) await reset(p, j);
+    return;
+  }
+  if (b.op === "retry" && ["failed", "cancelled"].includes(j.status)) {
+    check(!active.has(p.id), "Контейнер занят");
+    await reset(p, j);
+    j.status = "queued";
+    j.attempts = 0;
+    j.answer = "";
+    return;
+  }
+  if (
+    b.op === "cancel" &&
+    ["queued", "running", "question"].includes(j.status)
+  ) {
+    const running = j.status === "running";
+    j.status = "cancelled";
+    if (running) await reset(p, j);
+    return;
+  }
+  throw Error("Обновите страницу");
+}
+const assets = {
+  "/": "public/index.html",
+  "/app.js": "public/app.js",
+  "/style.css": "public/style.css",
+  "/icons.js": "node_modules/lucide/dist/umd/lucide.min.js",
+};
+for (const l of ["latin", "cyrillic"])
+  assets["/" + l + ".woff2"] =
+    "node_modules/@fontsource-variable/onest/files/onest-" +
+    l +
+    "-wght-normal.woff2";
+http
+  .createServer(async (req, res) => {
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'",
+    );
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      check(
+        ["localhost:" + port, "127.0.0.1:" + port].includes(req.headers.host) ||
+          process.env.AW_ORIGIN === "https://" + req.headers.host,
+      );
+      if (Object.hasOwn(assets, req.url)) {
+        const f = assets[req.url];
+        res.setHeader(
+          "Content-Type",
+          {
+            js: "text/javascript",
+            html: "text/html",
+            css: "text/css",
+            woff2: "font/woff2",
+          }[f.split(".").pop()],
+        );
+        return res.end(readFileSync(f));
+      }
+      check(
+        req.method === "POST" &&
+          req.url === "/api" &&
+          req.headers["content-type"] === "application/json",
+      );
+      const chunks = [];
+      let n = 0;
+      for await (const chunk of req) {
+        check((n += chunk.length) < 17000000, "Файл слишком большой");
+        chunks.push(chunk);
+      }
+      const b = JSON.parse(Buffer.concat(chunks));
+      res.setHeader("Content-Type", "application/json");
+      if (b.op === "login" && hash(str(b.password, 512)) === hash(password)) {
+        res.setHeader(
+          "Set-Cookie",
+          cookie +
+            "; HttpOnly; SameSite=Strict; Path=/" +
+            (process.env.AW_ORIGIN ? "; Secure" : ""),
+        );
+        return res.end("{}");
+      }
+      if (!req.headers.cookie?.split("; ").includes(cookie)) {
+        res.statusCode = 401;
+        return res.end("{}");
+      }
+      if (b.op === "logout") {
+        cookie = "aw=" + randomUUID();
+        return res.end("{}");
+      }
+      const value = await action(b);
+      if (!["state", "files", "file"].includes(b.op)) save();
+      res.end(JSON.stringify(value ?? {}));
+    } catch (e) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: e.message.slice(-1200) }));
+    }
+  })
+  .listen(port, "127.0.0.1", () =>
+    console.log(
+      "http://127.0.0.1:" + port,
+      process.env.AW_PASSWORD ? "" : "Пароль на этот запуск " + password,
+    ),
+  );

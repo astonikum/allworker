@@ -18,3 +18,4 @@ jobs:
         run: |
           docker run -d --name smoke --cap-drop ALL --security-opt no-new-privileges -v smoke:/work allworker:local
           docker exec smoke sh -ec 'touch test && git init && gh --version && codex --version && claude --version && python3 --version && scrot /work/test.png && test -s test.png'
+      - run: AW_SANDBOX_TEST=1 node --test sandbox.test.js
