@@ -1,0 +1,518 @@
+const $ = (q) => document.querySelector(q),
+  main = $("main"),
+  nav = $("nav"),
+  modal = $("dialog");
+const esc = (v) =>
+  String(v ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+const icon = (name) => `<i data-lucide="${name}"></i>`;
+const button = (op, i, t = "", label = t, id = "") =>
+  `<button type="button" data-op="${op}" data-id="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}">${i ? icon(i) : ""}${esc(t)}</button>`;
+const brand =
+  '<strong class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M1 22 11 4h7L5 28zm8 6L22 4l4 7-9 17zm12 0 7-13 4 7-3 6z"/></svg>Allworker</strong>';
+const bot = (t) =>
+  `<svg class="bot ${t}" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="currentColor"/><path fill="#202032" d="${t === "claude" ? "M6 12h4V9h12v3h4v11H6z" : t === "codex" ? "M5 11h22v11H5z" : "M6 13h3V9h14v4h3v7h-3v3H9v-3H6z"}"/><path stroke="white" stroke-width="3" d="M12 14v5m8-5v5"/></svg>`;
+const statuses = {
+  queued: "В очереди",
+  running: "В работе",
+  done: "Готово",
+  question: "Нужен ответ",
+  failed: "Ошибка",
+  cancelled: "Остановлена",
+};
+const browser = document.createElement("dialog");
+browser.className = "explorer";
+document.body.append(browser);
+let folder = ".",
+  sort = "name",
+  reverse = false,
+  tiles = false;
+async function explore(path) {
+  const items = await api("files", { name: path });
+  folder = path;
+  files = items;
+  if (!browser.open) browser.showModal();
+  paint();
+}
+function paint() {
+  if ($("[role=alert]")) document.body.append($("[role=alert]"));
+  const parts = folder.split("/");
+  const sorted = files
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(b.folder) - Number(a.folder) ||
+        (reverse ? -1 : 1) *
+          (sort === "name"
+            ? a.name.localeCompare(b.name, "ru", { numeric: true })
+            : a[sort] - b[sort]),
+    );
+  const header = (key, title) =>
+    button(
+      "sort",
+      sort === key ? (reverse ? "arrow-down" : "arrow-up") : "",
+      title,
+      title,
+      key,
+    );
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${button("reload", "refresh-cw", "", "Обновить")}${button("tiles", tiles ? "list" : "layout-grid", "", "Изменить вид")}${button("upload", "upload", "Загрузить")}</header>
+ <div class="path">${parts.map((s, i) => button("dir", i ? "chevron-right" : "folder", i ? s : p.name, i ? s : p.name, parts.slice(0, i + 1).join("/"))).join("")}<div class="grow"></div><input id="search" type="search" placeholder="Поиск в папке" aria-label="Поиск в папке"></div>
+ <div class="entries ${tiles ? "tiles" : ""}">${tiles ? "" : `<div class="row heading">${header("name", "Имя")}${header("modified", "Изменён")}${header("size", "Размер")}</div>`}
+ ${
+   sorted
+     .map((item) => {
+       const { name, modified, size, folder: isDir } = item;
+       const type = isDir
+         ? "folder"
+         : /\.(png|webp|jpg|jpeg)$/i.test(name)
+           ? "image"
+           : /\.(ts|tsx|js|json|css|py|html)$/.test(name)
+             ? "file-code"
+             : "file-text";
+       return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${new Date(modified).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" })}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
+     })
+     .join("") || "<p>Папка пуста</p>"
+ }</div><footer>${files.length} объектов</footer>`;
+  refresh();
+}
+
+let correction,
+  state = { projects: [], agents: [] },
+  p,
+  view = "chat",
+  side = "queue",
+  mode = "task",
+  files = [],
+  current,
+  old = "",
+  timer,
+  recording,
+  preview;
+const refresh = () => lucide.createIcons();
+function warn(e) {
+  let el = $("[role=alert]");
+  (modal.open ? modal : browser.open ? browser : document.body).append(el);
+  el.textContent = e.message;
+  el.hidden = false;
+  clearTimeout(timer);
+  timer = setTimeout(() => (el.hidden = true), 5500);
+}
+async function api(op, b = {}) {
+  const r = await fetch("/api", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project: p?.id, op, ...b }),
+  });
+  if (r.status === 401) {
+    browser.close();
+    login();
+    throw Error(op === "login" ? "Неверный пароль" : "Войдите в Allworker");
+  }
+  const data = await r.json();
+  if (!r.ok) throw Error(data.error);
+  return data;
+}
+function popup(title, body, op = "", submit = "Сохранить") {
+  if ($("[role=alert]")) document.body.append($("[role=alert]"));
+  modal.innerHTML = `<form><header><h2>${title}</h2>${button("close", "x", "", "Закрыть")}</header>${body}${op ? `<button class="primary">${submit}</button>` : ""}</form>`;
+  modal.showModal();
+  refresh();
+  modal.querySelector("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.currentTarget;
+    if (!op) return;
+    const b = Object.fromEntries(new FormData(f));
+    f.querySelector(".primary").disabled = true;
+    try {
+      const result = await api(op, b);
+      modal.close();
+      if (op === "project") {
+        view = "chat";
+        p = result;
+        side = "queue";
+      }
+      if (op === "agent") view = "agents";
+      await sync(true);
+    } catch (e) {
+      warn(e);
+    } finally {
+      f.querySelector(".primary").disabled = false;
+    }
+  };
+}
+function field(name, title, value = "", type = "text", required = true) {
+  return `<label>${title}<input ${required ? "required" : ""} name="${name}" type="${type}" value="${esc(value)}"></label>`;
+}
+function login() {
+  if (!modal.open || !modal.querySelector("[name=password]"))
+    popup(
+      brand,
+      field("password", "Пароль сервера", "", "password"),
+      "login",
+      "Войти",
+    );
+}
+const agent = (id) => state.agents.find((a) => a.id === id);
+const pending = (j) => ["running", "question", "queued"].includes(j.status);
+const time = (t) =>
+  new Date(t).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
+async function sync(force = false) {
+  const next = await api("state"),
+    raw = JSON.stringify(next);
+  if (!force && old === raw) return;
+  old = raw;
+  state = next;
+  const prev = p?.id;
+  p = state.projects.find((x) => x.id === prev) || state.projects[0];
+  if (!p && view === "chat") view = "projects";
+  current = p?.jobs.find(pending);
+  if (mode === "correct" && current?.id !== correction?.id) {
+    warn(Error("Задача изменилась. Выберите режим отправки заново."));
+    mode = "expired";
+  }
+  const draft = $("#draft"),
+    text = draft?.value,
+    focus = document.activeElement === draft,
+    selected = $("#target")?.value;
+  const area = $(".feed"),
+    bottom = area ? area.scrollHeight - area.scrollTop - area.clientHeight : 0,
+    top = area?.scrollTop;
+  nav.innerHTML = `<header>${brand}${button("menu", "panel-left", "", "Меню")}</header>
+ ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
+ <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
+ ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
+ <footer>${icon("hard-drive")}<span>Личный сервер<small>Allworker</small></span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
+  nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
+  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${button("github", "git-branch", p.github ? "Подключён" : "GitHub")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
+  refresh();
+  if ($("#draft")) {
+    $("#draft").value = text || "";
+    if (mode === "task" && selected && agent(selected))
+      $("#target").value = selected;
+    if (focus) $("#draft").focus();
+    $(".feed").scrollTop = bottom < 60 || force ? $(".feed").scrollHeight : top;
+  }
+}
+function listing() {
+  const agents = view === "agents",
+    list = agents ? state.agents : state.projects;
+  return `<article>${!list.length ? `<h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2><p>${agents ? "Добавьте API или CLI. Вход в CLI выполняется отдельно в каждом контейнере." : "Для каждого проекта сервер создаст контейнер с отдельной рабочей папкой."}</p>` : ""}${list
+    .map((a) => {
+      const job = state.projects.find((x) =>
+        x.jobs.some((j) => j.worker === a.id && j.status === "running"),
+      );
+      return agents
+        ? `<section class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${!a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : "Загрузка " + (job ? 1 : 0) + " из 1"}</small></div>${a.type === "api" ? "" : button("access", "terminal", "", "Вход в CLI", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</section>`
+        : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
+    })
+    .join("")}</article>`;
+}
+function chat() {
+  main.dataset.mode = mode;
+  main.dataset.side = side;
+  const list = p.jobs.filter(pending);
+  return `<div class="workspace"><div class="thread"><div class="feed"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2><p>Опишите задачу или загрузите файлы проекта.</p>${state.agents.length ? "" : button("add", "plus", "Добавить агента")}`}</article></div>
+ <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}</div>
+ ${mode === "correct" ? `<div class="ref">${icon("corner-up-left")}<span>${esc(current.text)}</span></div>` : mode === "expired" ? "<small>Задача завершилась. Выберите режим заново.</small>" : ""}
+ <div class="input"><textarea id="draft" rows="2" placeholder="${mode === "task" ? "Опишите задачу…" : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
+ <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></label><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
+ <aside><div class="tabs">${button("queue", "list-todo", "Задачи " + list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
+ ${
+   ["running", "question", "queued", "failed", "done", "cancelled"]
+     .map((s) => {
+       const items = p.jobs.filter((j) => j.status === s);
+       return items.length
+         ? `<h3>${statuses[s]} <span>${items.length}</span></h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon({ done: "circle-check", running: "loader", failed: "circle-alert", question: "circle-help", cancelled: "circle-stop" }[s] || "circle")}<span>${esc(j.text.slice(0, 95))}<small>${esc(j.agent || agent(j.target)?.name || "Авто")}</small></span></button>`).join("")}`
+         : "";
+     })
+     .join("") || "<p>Задач пока нет</p>"
+ }</aside></div>`;
+}
+function media(s) {
+  const names = [
+    ...s.matchAll(
+      /(?:^|[\s`(])(?:\/work\/|\.\/)?([\p{L}\d_./-]+\.(?:png|jpe?g|webp|wav|mp3|webm|mp4))(?=$|[\s`),.])/giu,
+    ),
+  ];
+  return names
+    .map((m) => button("file", "paperclip", m[1], m[1], "./" + m[1]))
+    .join("");
+}
+function message(j) {
+  const a = agent(j.worker);
+  return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
+ ${j.events
+   .filter((x) => x.startsWith("Корректировка"))
+   .map((x) => '<div class="user">' + esc(x) + "</div>")
+   .join("")}
+ <header>${bot((a || agent(j.target))?.type)}<b>${esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
+ ${j.events.length ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>` : ""}
+ <div class="answer">${esc(j.answer)
+   .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+   .replace(/`([^`]+)`/g, "<code>$1</code>")}</div>
+ ${media(j.answer)}${j.status === "question" ? button("correct", "reply", "Ответить") : ""}</section>`;
+}
+async function upload(file) {
+  const project = p.id;
+  const dest = browser.open ? folder : ".";
+  const data = await new Promise((ok, no) => {
+    const reader = new FileReader();
+    reader.onload = () => ok(reader.result.split(",")[1]);
+    reader.onerror = no;
+    reader.readAsDataURL(file);
+  });
+  await api("upload", { project, data, name: dest + "/" + file.name });
+  if (p.id !== project || !$("#draft")) return;
+  if (browser.open) return explore(folder);
+  $("#draft").value += " " + file.name + " ";
+  $("#draft").focus();
+}
+async function click(op, id) {
+  const draft = $("#draft");
+  if (
+    recording &&
+    ["projects", "agents", "open", "new", "add", "lock", "send"].includes(op)
+  )
+    throw Error("Сначала завершите запись");
+  switch (op) {
+    case "menu":
+      document.body.classList.toggle("menu");
+      return;
+    case "panel":
+    case "hide":
+      document.body.classList.toggle("panel");
+      return;
+    case "close":
+      modal.close();
+      return;
+    case "lock":
+      await api("logout");
+      location.reload();
+      return;
+    case "open":
+      p = state.projects.find((x) => x.id === id);
+      side = "queue";
+      mode = "task";
+      view = "chat";
+      if (draft) draft.value = "";
+      break;
+    case "agents":
+    case "projects":
+      view = op;
+      break;
+    case "queue":
+      return;
+    case "files":
+      return explore(".");
+    case "dir":
+      return explore(id);
+    case "reload":
+      return explore(folder);
+    case "back":
+      browser.close();
+      return;
+    case "tiles":
+      tiles = !tiles;
+      return paint();
+    case "sort":
+      reverse = sort === id && !reverse;
+      sort = id;
+      return paint();
+    case "jump":
+      $("#j" + id).scrollIntoView();
+      if (innerWidth < 1000) document.body.classList.remove("panel");
+      return;
+    case "task":
+    case "correct":
+      mode = op;
+      correction = current;
+      await sync(true);
+      $("#draft").focus();
+      return;
+    case "send":
+      if (!draft.value.trim()) return;
+      if (mode === "expired") throw Error("Выберите режим отправки");
+      await api(mode, {
+        text: draft.value,
+        agent: $("#target").value,
+        job: correction?.id,
+      });
+      draft.value = "";
+      mode = "task";
+      break;
+    case "new":
+      return popup(
+        "Новый проект",
+        field("name", "Название проекта"),
+        "project",
+        "Создать проект",
+      );
+    case "settings":
+      return popup(
+        "Правила проекта",
+        `<label>Постоянные инструкции<textarea name="rules" rows="6">${esc(p.rules)}</textarea></label>` +
+          field(
+            "test",
+            "Команда проверки после ответа",
+            p.test,
+            "text",
+            false,
+          ) +
+          `<small>Контейнер · ${p.box}</small>`,
+        "settings",
+      );
+    case "github":
+      return popup(
+        "GitHub",
+        `<p>Используйте токен только для нужного репозитория. Все агенты проекта смогут прочитать его внутри контейнера.</p>` +
+          field("key", "Токен GitHub", "", "password"),
+        "github",
+        "Подключить",
+      );
+    case "add":
+      popup(
+        "Добавить агента",
+        field("name", "Имя") +
+          '<label>Подключение<select name="type"><option value="api">OpenAI-совместимый API</option><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>' +
+          field("model", "Модель", "", "text", false) +
+          '<div id="api">' +
+          field(
+            "url",
+            "Адрес API",
+            "https://api.openai.com/v1/chat/completions",
+            "url",
+          ) +
+          field("key", "Ключ API", "", "password", false) +
+          "</div><small>Для CLI после добавления откройте инструкцию входа в списке агентов.</small>",
+        "agent",
+        "Добавить",
+      );
+      $("[name=type]").onchange = (e) =>
+        ($("#api").hidden = e.target.value !== "api");
+      return;
+    case "access":
+      return popup(
+        "Вход в CLI",
+        "<p>На сервере выполните команду для каждого нужного проекта. Авторизация будет доступна всем процессам проекта.</p>" +
+          state.projects
+            .map(
+              (x) =>
+                `<b>${esc(x.name)}</b><pre>docker exec -it -e HOME=/home/node/${id} ${x.box} sh -c 'mkdir -p "$HOME" &amp;&amp; ${agent(id).type === "codex" ? "codex login --device-auth" : "claude auth login"}'</pre>`,
+            )
+            .join(""),
+      );
+    case "toggle":
+      await api(op, { agent: id });
+      break;
+    case "retry":
+    case "cancel":
+      await api(op, { job: id });
+      break;
+    case "upload":
+      $("#file").click();
+      return;
+    case "voice": {
+      if (recording) {
+        recording.stop();
+        recording = null;
+        break;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const r = (recording = new MediaRecorder(stream));
+      r.ondataavailable = (e) =>
+        upload(
+          new File(
+            [e.data],
+            "voice-" +
+              Date.now() +
+              (e.data.type.includes("mp4") ? ".mp4" : ".webm"),
+          ),
+        ).catch(warn);
+      r.onstop = () => stream.getTracks().forEach((t) => t.stop());
+      r.start();
+      break;
+    }
+    case "screen":
+    case "file": {
+      if (op === "screen") id = "Экран.png";
+      const raw = atob(await api(op, { name: id })),
+        ext = id.split(".").pop().toLowerCase();
+      const type = {
+        png: "image/png",
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        webp: "image/webp",
+        webm: "audio/webm",
+        mp4: "audio/mp4",
+        wav: "audio/wav",
+        mp3: "audio/mpeg",
+      }[ext];
+      const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+      modal.className = "preview";
+      if (preview) URL.revokeObjectURL(preview);
+      preview = URL.createObjectURL(
+        new Blob([bytes], { type: type || "application/octet-stream" }),
+      );
+      popup(
+        esc(op === "screen" ? id : id.slice(2)),
+        (type?.startsWith("image")
+          ? `<img alt="Просмотр" src="${preview}">`
+          : type
+            ? `<audio controls src="${preview}"></audio>`
+            : `<pre>${esc(new TextDecoder().decode(bytes.slice(0, 60000)))}</pre>`) +
+          `<a href="${preview}" download="${esc(id.split("/").pop())}">Скачать</a>`,
+      );
+      return;
+    }
+  }
+  if (innerWidth < 760) document.body.classList.remove("menu");
+  await sync(true);
+}
+document.onclick = (e) => {
+  const b = e.target.closest("[data-op]");
+  if (b) {
+    b.disabled = true;
+    click(b.dataset.op, b.dataset.id)
+      .catch(warn)
+      .finally(() => (b.disabled = false));
+  }
+};
+document.oninput = (e) => {
+  if (e.target.id === "search")
+    for (const el of browser.querySelectorAll("button.row"))
+      el.hidden = !el.textContent
+        .toLowerCase()
+        .includes(e.target.value.toLowerCase());
+};
+document.onchange = (e) => {
+  if (e.target.id === "file" && e.target.files[0])
+    upload(e.target.files[0]).catch(warn);
+};
+document.onkeydown = (e) => {
+  if (
+    e.target.id === "draft" &&
+    e.key === "Enter" &&
+    !e.shiftKey &&
+    !e.isComposing
+  ) {
+    e.preventDefault();
+    $("[data-op=send]").click();
+  }
+};
+modal.onclose = () => (modal.className = "");
+modal.oncancel = (e) => {
+  if (modal.querySelector("[name=password]")) e.preventDefault();
+};
+async function poll() {
+  try {
+    if (!modal.open && !browser.open) await sync();
+  } catch (e) {
+    if (!modal.open) warn(e);
+  } finally {
+    setTimeout(poll, 2300);
+  }
+}
+poll();

@@ -52,7 +52,7 @@ test(
         return res.end();
       }
       const prompt = messages[1].content;
-      if (prompt.includes("WAIT") && !prompt.includes("CORRECTED")) {
+      if (prompt.includes("Task: WAIT") && !prompt.includes("CORRECTED")) {
         seen = true;
         return;
       }
@@ -91,6 +91,8 @@ test(
       });
     const data = Buffer.from("attachment").toString("base64");
     await api("upload", { name: "input.txt", data });
+    assert.ok((await api("files")).some((f) => f.name === "input.txt"));
+    assert.ok((await api("screen")).startsWith("iVBOR"));
     await api("settings", { test: "test -f output.txt" });
     await api("task", { text: "WAIT" });
     await api("task", { text: "SECOND" });

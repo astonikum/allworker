@@ -43,6 +43,7 @@ async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
   j.status = "running";
+  j.answer = "";
   j.agent = a.name;
   a.last = stamp();
   j.attempts++;
@@ -216,6 +217,12 @@ async function action(b) {
     });
     return;
   }
+  if (b.op === "screen")
+    return run(p, [
+      "bash",
+      "-ec",
+      `file=$(mktemp --suffix=.png); trap 'rm -f "$file"' EXIT; scrot -o "$file"; base64 -w0 "$file"`,
+    ]);
   if (["files", "file", "upload"].includes(b.op)) {
     const name = b.name ?? ".";
     check(
@@ -354,7 +361,7 @@ http
         return res.end("{}");
       }
       const value = await action(b);
-      if (!["state", "files", "file"].includes(b.op)) save();
+      if (!["state", "files", "file", "screen"].includes(b.op)) save();
       res.end(JSON.stringify(value ?? {}));
     } catch (e) {
       res.statusCode = 400;
