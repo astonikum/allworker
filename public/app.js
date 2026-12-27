@@ -23,6 +23,114 @@ const statuses = {
   failed: "Ошибка",
   cancelled: "Остановлена",
 };
+const consoleButton = (path = ".") =>
+  button("terminal", "terminal", "Консоль", "Консоль", path);
+const shells = new Map();
+function openTerminal(path) {
+  path = path.replace(/^\.\//, "");
+  const key = p.id + "/" + path;
+  if (shells.has(key)) return shells.get(key)();
+  const panel = document.createElement("dialog");
+  panel.className = "shell";
+  panel.setAttribute("aria-label", "Консоль проекта");
+  panel.innerHTML = `<header>${icon("terminal")}<b>${esc(p.name)}</b><small>${esc(path === "." ? "/work" : "/work/" + path)}</small><div class="grow"></div>
+    <button title="Прервать команду">Ctrl+C</button><button aria-label="Развернуть или уменьшить" title="Развернуть или уменьшить">${icon("maximize-2")}</button>
+    <button title="Свернуть" aria-label="Свернуть">${icon("minus")}</button><button title="Завершить сеанс" aria-label="Завершить сеанс">${icon("x")}</button></header><div class="viewport"></div>`;
+  document.body.append(panel);
+  const [interrupt, expand, hide, end] = panel.querySelectorAll("button");
+  const viewport = panel.querySelector(".viewport");
+  const term = new Terminal({
+    disableStdin: true,
+    cursorBlink: true,
+    fontSize: 14,
+    fontFamily: "Menlo, Consolas, monospace",
+    theme: {
+      background: "#171924",
+      foreground: "#ecedf6",
+      red: "#ff8a91",
+      green: "#86dfac",
+      cyan: "#77ddcb",
+      brightCyan: "#87e3d1",
+      blue: "#939bff",
+      brightBlue: "#adb4ff",
+    },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  panel.showModal();
+  term.open(viewport);
+  refresh();
+  const url = new URL("/terminal", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  url.search = new URLSearchParams({ project: p.id, folder: path });
+  const socket = new WebSocket(url);
+  socket.binaryType = "arraybuffer";
+  const send = (data) => {
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
+  };
+  const resize = () => send([term.rows, term.cols]);
+  term.onResize(resize);
+  term.onData((data) => {
+    for (let i = 0; i < data.length; i += 32000) send(data.slice(i, i + 32000));
+  });
+  socket.onopen = () => {
+    resize();
+    term.options.disableStdin = false;
+    if (panel.open) term.focus();
+  };
+  socket.onmessage = (e) => term.write(new Uint8Array(e.data));
+  const observer = new ResizeObserver(() => {
+    if (panel.open) fit.fit();
+  });
+  observer.observe(viewport);
+  function show() {
+    if (!panel.open) panel.showModal();
+    fit.fit();
+    term.focus();
+  }
+  function dispose() {
+    shells.delete(key);
+    panel.onclose = null;
+    socket.onclose = socket.onmessage = socket.onopen = null;
+    socket.close();
+    observer.disconnect();
+    term.dispose();
+    panel.remove();
+  }
+  socket.onclose = (e) => {
+    if (!panel.open) return dispose();
+    term.options.disableStdin = true;
+    term.writeln(
+      "\r\n" +
+        (e.reason ||
+          (e.wasClean && e.code === 1000
+            ? "Сеанс завершён"
+            : "Соединение прервано")),
+    );
+    interrupt.textContent = "Повторить";
+    interrupt.onclick = () => {
+      dispose();
+      openTerminal(path);
+    };
+  };
+  interrupt.onclick = () => {
+    send("\x03");
+    term.focus();
+  };
+  expand.onclick = () => {
+    panel.classList.toggle("full");
+    show();
+  };
+  hide.onclick = () => panel.close();
+  panel.oncancel = (e) => e.preventDefault();
+  panel.onclose = () => {
+    if (socket.readyState === WebSocket.CLOSED) dispose();
+  };
+  end.onclick = dispose;
+  shells.set(key, show);
+  show();
+}
+
 const browser = document.createElement("dialog");
 browser.className = "explorer";
 document.body.append(browser);
@@ -54,7 +162,7 @@ async function openGit(path) {
 async function renderGit() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const { history, branch, changes } = gitData;
-  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", "GitHub")}</header>
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", "GitHub")}</header>
  <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${icon("git-branch")}${esc(branch)}</div>
  <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения " + changes.length)}${button("history", "history", "История")}</div>
  ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<small>${sha.slice(0, 7)} · ${esc(author)} · ${esc(date)}</small></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code>${esc(f.name)}</button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
@@ -121,7 +229,7 @@ function paint() {
       title,
       key,
     );
-  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${button("reload", "refresh-cw", "", "Обновить")}${button("tiles", tiles ? "list" : "layout-grid", "", "Изменить вид")}${button("upload", "upload", "Загрузить")}</header>
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(folder)}${button("reload", "refresh-cw", "", "Обновить")}${button("tiles", tiles ? "list" : "layout-grid", "", "Изменить вид")}${button("upload", "upload", "Загрузить")}</header>
  <div class="path">${parts.map((s, i) => button("dir", i ? "chevron-right" : "folder", i ? s : p.name, i ? s : p.name, parts.slice(0, i + 1).join("/"))).join("")}<div class="grow"></div><input id="search" type="search" placeholder="Поиск в папке" aria-label="Поиск в папке"></div>
  <div class="entries ${tiles ? "tiles" : ""}">${tiles ? "" : `<div class="row heading">${header("name", "Имя")}${header("modified", "Изменён")}${header("size", "Размер")}</div>`}
  ${
@@ -249,7 +357,7 @@ async function sync(force = false) {
  ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
  <footer>${icon("hard-drive")}<span>Личный сервер<small>Allworker</small></span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
-  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
+  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   refresh();
   if ($("#draft")) {
     $("#draft").value = text || "";
@@ -368,6 +476,8 @@ async function click(op, id) {
       break;
     case "queue":
       return;
+    case "terminal":
+      return openTerminal(id);
     case "git":
       historyTab = false;
       return openGit();

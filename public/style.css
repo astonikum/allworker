@@ -807,3 +807,88 @@ dialog [role="alert"] {
 .git section .tabs {
   gap: 0;
 }
+.shell {
+  margin: auto 0 0;
+  width: 100%;
+  max-width: none;
+  height: 52dvh;
+  max-height: 100dvh;
+  background: #171924;
+  color: #ecedf6;
+  padding: 0;
+  border-radius: 14px 14px 0 0;
+  overflow: hidden;
+}
+.shell[open] {
+  display: flex;
+  flex-direction: column;
+}
+.shell.full {
+  height: 100dvh;
+  border-radius: 0;
+}
+.shell::backdrop {
+  background: #12152822;
+  backdrop-filter: none;
+}
+.shell header {
+  padding: 8px 18px;
+  gap: 8px;
+  margin: 0;
+  background: #222431;
+  justify-content: start;
+  min-height: 54px;
+}
+.shell header > svg {
+  color: #87e3d1;
+}
+.shell header b,
+.shell header small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shell header small {
+  color: #bfc3d6;
+  margin: 0;
+}
+.shell header button {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.shell header button:hover {
+  background: #393b4b;
+}
+.shell .viewport {
+  flex: 1;
+  min-height: 0;
+  margin: 16px 8px 10px 20px;
+}
+@media (max-width: 900px) {
+  [data-op="terminal"] {
+    font-size: 0;
+    gap: 0;
+  }
+  .shell header {
+    gap: 2px;
+    padding: 8px;
+  }
+  .shell header b {
+    display: none;
+  }
+  .shell .viewport {
+    margin: 10px 4px 8px 10px;
+  }
+  .shell {
+    height: 64dvh;
+  }
+}
+@media (max-width: 420px) {
+  .explorer header [data-op="upload"] {
+    font-size: 0;
+    gap: 0;
+  }
+  main > header button {
+    padding: 7px;
+  }
+}
