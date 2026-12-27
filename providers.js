@@ -25,15 +25,25 @@ export function readHeaders(a, model, h, now = Date.now()) {
     const remaining = value("remaining"),
       limit = value("limit"),
       reset = delayMs(value("reset"), now);
-    if (remaining !== null && Number.isFinite(+remaining))
+    if (remaining?.trim() && Number.isFinite(+remaining))
       windows.push({
         unit,
         remaining: +remaining,
         limit: limit === null ? null : +limit,
-        reset: reset ? now + reset : null,
+        reset:
+          reset && Number.isFinite(new Date(now + reset).getTime())
+            ? now + reset
+            : null,
       });
   }
-  if (windows.length) a.quota = { model, at: now, windows };
+  if (windows.length) {
+    a.quota = { model, at: now, windows };
+    if (!h.get("retry-after") && !h.get("retry-after-ms")) {
+      for (const w of windows)
+        if (w.remaining === 0 && w.reset > now)
+          a.until = Math.max(a.until || 0, w.reset);
+    }
+  }
   return (
     (Number(h.get("retry-after-ms")) ||
       delayMs(h.get("retry-after"), now) ||
@@ -113,6 +123,18 @@ export async function discover(a, p, run) {
     ]);
     const { windows, models } = codexData(JSON.parse(raw));
     a.quota = { project: p.id, at: Date.now(), windows };
+    const reset = Math.max(
+      0,
+      ...windows
+        .filter(
+          (w) =>
+            w.unit === "codex" &&
+            w.used >= 100 &&
+            Number.isFinite(new Date(w.reset).getTime()),
+        )
+        .map((w) => w.reset),
+    );
+    if (reset > Date.now()) a.until = reset;
     return models;
   }
   const url = new URL(a.url);

@@ -30,7 +30,6 @@ const stamp = () => Date.now();
 for (const p of projects)
   for (const j of p.jobs)
     if (j.status === "running" || (j.status === "queued" && j.candidate)) {
-      delete j.baseline;
       delete j.candidate;
       j.status = "failed";
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
@@ -125,6 +124,11 @@ async function work(p, j, a) {
     }
     if (!/^(CONTINUE|DONE):/i.test(result))
       result = "CONTINUE: Verify completion and use required format. " + result;
+    if (!/^CONTINUE:/i.test(result) && j.reviewer) {
+      const [manifest] = await snapshot(p, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      j.fingerprint = fingerprint(manifest);
+    }
     if (!/^CONTINUE:/i.test(result) && p.test) {
       log("Проверка · " + p.test);
       try {
@@ -150,9 +154,6 @@ async function work(p, j, a) {
       const answer = result.replace(/^DONE:\s*/i, "");
       check(answer, "Пустой результат задачи");
       if (j.reviewer) {
-        const [manifest] = await snapshot(p, ctrl.signal);
-        if (ctrl.signal.aborted) return;
-        j.fingerprint = fingerprint(manifest);
         j.candidate = answer;
         j.status = "queued";
         log("Ожидает независимого ревью");
@@ -171,8 +172,11 @@ async function work(p, j, a) {
       const reset = a.quota?.windows.find(
         (w) => (w.used >= 100 || w.status === "rejected") && w.reset > stamp(),
       )?.reset;
+      const retry = stamp() + e.delay * 1000;
       a.until =
-        e.delay > 0 ? stamp() + e.delay * 1000 : reset || stamp() + 300000;
+        e.delay > 0 && Number.isFinite(new Date(retry).getTime())
+          ? retry
+          : reset || stamp() + 300000;
       log(a.name + " · лимит до " + new Date(a.until).toISOString());
       if (reviewing) j.reviewLimits = (j.reviewLimits || 0) + 1;
       j.status =
@@ -184,7 +188,7 @@ async function work(p, j, a) {
     }
   } finally {
     if (["failed", "done", "cancelled"].includes(j.status)) {
-      delete j.baseline;
+      if (j.status === "done") delete j.baseline;
       delete j.candidate;
     }
     active.delete(p.id);
@@ -241,7 +245,7 @@ async function action(b) {
       projects: projects.map(({ githubKey, jobs, ...p }) => ({
         ...p,
         legacyGithub: Boolean(p.github && !githubKey),
-        jobs: jobs.map(({ candidate, baseline, ...j }) => ({
+        jobs: jobs.map(({ candidate, baseline, fingerprint, ...j }) => ({
           ...j,
           reviewing: Boolean(candidate),
         })),
@@ -265,13 +269,13 @@ async function action(b) {
     projects.unshift(p);
     return { id };
   }
-  if (b.op === "agent") {
+  if (b.op === "agent" || b.op === "previewModels") {
     check(["api", "codex", "claude"].includes(b.type));
     const a = {
       id: randomUUID(),
-      name: str(b.name, 50),
+      name: b.op === "agent" ? str(b.name, 50) : "",
       type: b.type,
-      model: b.model ? str(b.model) : "",
+      model: b.model ? str(b.model, 160) : "",
       enabled: true,
       last: 0,
       until: 0,
@@ -279,7 +283,7 @@ async function action(b) {
     if (a.type === "api") {
       const u = new URL(str(b.url, 1024));
       check(
-        a.model &&
+        (a.model || b.op === "previewModels") &&
           !u.username &&
           !u.password &&
           !u.hash &&
@@ -292,6 +296,14 @@ async function action(b) {
       a.url = u.href;
       a.key = b.key ? str(b.key, 4096) : "";
     }
+    if (b.op === "previewModels") {
+      check(a.type === "api");
+      return { models: await discover(a, null, run) };
+    }
+    if (a.type === "api" && Array.isArray(b.models))
+      a.models = b.models
+        .slice(0, 2000)
+        .filter((x) => typeof x === "string" && x.length <= 160 && x.trim());
     if (a.type === "claude") a.models = ["sonnet", "opus", "haiku"];
     agents.push(a);
     return;
@@ -310,6 +322,7 @@ async function action(b) {
     if (b.key && a.type === "api") {
       a.key = str(b.key, 4096);
       delete a.quota;
+      delete a.models;
       a.until = 0;
     }
     a.model = model;
@@ -479,7 +492,6 @@ async function action(b) {
   ) {
     const running = j.status === "running";
     j.status = "cancelled";
-    delete j.baseline;
     delete j.candidate;
     if (running) await reset(p, j);
     return;

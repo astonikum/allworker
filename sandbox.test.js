@@ -232,5 +232,12 @@ test(
     ]);
     assert.match(result.projects[0].jobs.at(-1).verdict, /^APPROVE:/);
     assert.ok(!JSON.stringify(result).includes("test-secret"));
+    await api("settings", { reviewer, test: "touch unexpected.txt" });
+    await api("task", { text: "REVIEW_JOB_2", agent: writer });
+    const changed = await until(
+      (s) => s.projects[0].jobs.at(-1).status === "failed",
+    );
+    assert.match(changed.projects[0].jobs.at(-1).answer, /Файлы изменились/);
+    assert.equal(reviews, 2);
   },
 );

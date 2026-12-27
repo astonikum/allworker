@@ -296,6 +296,11 @@ function popup(title, body, op = "", submit = "Сохранить") {
     const f = e.currentTarget;
     if (!op) return;
     const b = Object.fromEntries(new FormData(f));
+    if (op === "agent" && b.type === "api")
+      b.models = Array.from(
+        f.querySelectorAll("datalist option"),
+        (o) => o.value,
+      );
     f.querySelector(".primary").disabled = true;
     try {
       const result = await api(op, b);
@@ -333,7 +338,17 @@ const time = (t) =>
 async function sync(force = false) {
   const next = await api("state"),
     raw = JSON.stringify(next);
-  if (!force && old === raw) return;
+  if (!force && old === raw) {
+    if (
+      view !== "agents" ||
+      !state.agents.some((a) =>
+        [a.until, ...(a.quota?.windows || []).map((w) => w.reset)].some(
+          (t) => t && Date.now() >= t && Date.now() - t < 5000,
+        ),
+      )
+    )
+      return;
+  }
   old = raw;
   state = next;
   const prev = p?.id;
@@ -347,7 +362,8 @@ async function sync(force = false) {
   const draft = $("#draft"),
     text = draft?.value,
     focus = document.activeElement === draft,
-    selected = $("#target")?.value;
+    selected = $("#target")?.value,
+    previousModel = $("#model")?.value;
   const area = $(".feed"),
     bottom = area ? area.scrollHeight - area.scrollTop - area.clientHeight : 0,
     top = area?.scrollTop;
@@ -361,12 +377,102 @@ async function sync(force = false) {
   refresh();
   if ($("#draft")) {
     $("#draft").value = text || "";
-    if (mode === "task" && selected && agent(selected))
+    if (
+      mode === "task" &&
+      selected &&
+      selected !== p.reviewer &&
+      agent(selected)
+    )
       $("#target").value = selected;
+    taskModel(previousModel);
     if (focus) $("#draft").focus();
     $(".feed").scrollTop = bottom < 60 || force ? $(".feed").scrollHeight : top;
   }
 }
+function limits(a) {
+  const q = a.quota;
+  if (!q?.windows.length)
+    return "<small>Провайдер пока не передал квоту</small>";
+  const labels = {
+    five_hour: "5 часов",
+    seven_day: "7 дней",
+    seven_day_opus: "7 дней · Opus",
+    seven_day_sonnet: "7 дней · Sonnet",
+    tokens: "Токены",
+    requests: "Запросы",
+    "project-tokens": "Токены проекта",
+  };
+  const date = (ms) =>
+    new Date(ms).toLocaleString("ru", {
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  const source =
+    q.model || state.projects.find((x) => x.id === q.project)?.name || a.type;
+  return `<div class="limits">${q.windows
+    .map((w) => {
+      const duration =
+        w.minutes === 300
+          ? "5 часов"
+          : w.minutes === 10080
+            ? "7 дней"
+            : w.minutes
+              ? w.minutes + " мин"
+              : "";
+      const title = [labels[w.unit] || w.unit, duration]
+        .filter(Boolean)
+        .join(" · ");
+      const percent =
+        w.used ?? (w.limit ? (100 * w.remaining) / w.limit : null);
+      const amount =
+        w.remaining != null
+          ? "Осталось " +
+            w.remaining.toLocaleString("ru") +
+            (w.limit != null ? " из " + w.limit.toLocaleString("ru") : "")
+          : w.used != null
+            ? "Использовано " +
+              w.used.toLocaleString("ru", { maximumFractionDigits: 8 }) +
+              "%"
+            : {
+                allowed: "Доступно",
+                allowed_warning: "Близко к лимиту",
+                rejected: "Лимит исчерпан",
+              }[w.status] || "Нет данных";
+      return `<div><span>${esc(title)}</span><b>${esc(amount)}</b>${Number.isFinite(percent) ? `<progress max="100" value="${Math.max(0, Math.min(100, percent))}" aria-label="${w.remaining != null ? "Осталось" : "Использовано"}"></progress>` : ""}<small>${w.reset ? (w.reset < Date.now() ? "Окно завершилось · " : "Сброс · ") + date(w.reset) : "Время сброса неизвестно"}</small></div>`;
+    })
+    .join("")}</div><small>${esc(source)} · замер ${date(q.at)}</small>`;
+}
+function modelList(a) {
+  return [...new Set([a.model, ...(a.models || [])].filter(Boolean))]
+    .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`)
+    .join("");
+}
+function taskModel(value = "") {
+  const a = agent($("#target").value);
+  const el = $("#model");
+  el.hidden = !a;
+  if (!a) return;
+  el.innerHTML =
+    (a.model ? "" : '<option value="">По умолчанию</option>') + modelList(a);
+  if (value && [...el.options].some((o) => o.value === value)) el.value = value;
+}
+function configure(a) {
+  popup(
+    esc(a.name),
+    `<input type="hidden" name="agent" value="${a.id}">
+ <label>Модель по умолчанию<input name="model" list="models" value="${esc(a.model)}" ${a.type === "api" ? "required" : ""} placeholder="Выберите или введите ID"></label>
+ <datalist id="models">${modelList(a)}</datalist>
+ ${a.type === "codex" ? `<label>Профиль проекта<select name="project">${state.projects.map((x) => `<option value="${x.id}" ${x.id === p?.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>` : ""}
+ ${a.type !== "claude" ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
+ <div id="catalog"></div><div id="quota">${limits(a)}</div>
+ ${a.type === "api" ? field("key", a.hasKey ? "Заменить ключ API · пустое поле сохранит текущий" : "Ключ API", "", "password", false) : ""}`,
+    "configure",
+  );
+}
+
 function listing() {
   const agents = view === "agents",
     list = agents ? state.agents : state.projects;
@@ -376,7 +482,7 @@ function listing() {
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
       return agents
-        ? `<section class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${!a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : "Загрузка " + (job ? 1 : 0) + " из 1"}</small></div>${a.type === "api" ? "" : button("access", "terminal", "", "Вход в CLI", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</section>`
+        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${!a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : "Загрузка " + (job ? 1 : 0) + " из 1"}</small></div>${a.type === "api" ? "" : button("access", "terminal", "", "Вход в CLI", a.id)}${button("configure", "settings-2", "", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
         : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
     })
     .join("")}</article>`;
@@ -389,14 +495,19 @@ function chat() {
  <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}</div>
  ${mode === "correct" ? `<div class="ref">${icon("corner-up-left")}<span>${esc(current.text)}</span></div>` : mode === "expired" ? "<small>Задача завершилась. Выберите режим заново.</small>" : ""}
  <div class="input"><textarea id="draft" rows="2" placeholder="${mode === "task" ? "Опишите задачу…" : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
- <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}</select></label><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
+ <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents
+   .filter((a) => a.id !== p.reviewer)
+   .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+   .join(
+     "",
+   )}</select></label><select hidden id="model" aria-label="Модель задачи"></select><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
  <aside><div class="tabs">${button("queue", "list-todo", "Задачи " + list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
  ${
    ["running", "question", "queued", "failed", "done", "cancelled"]
      .map((s) => {
        const items = p.jobs.filter((j) => j.status === s);
        return items.length
-         ? `<h3>${statuses[s]} <span>${items.length}</span></h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon({ done: "circle-check", running: "loader", failed: "circle-alert", question: "circle-help", cancelled: "circle-stop" }[s] || "circle")}<span>${esc(j.text.slice(0, 95))}<small>${esc(j.agent || agent(j.target)?.name || "Авто")}</small></span></button>`).join("")}`
+         ? `<h3>${statuses[s]} <span>${items.length}</span></h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon({ done: "circle-check", running: "loader", failed: "circle-alert", question: "circle-help", cancelled: "circle-stop" }[s] || "circle")}<span>${esc(j.text.slice(0, 95))}<small>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</small></span></button>`).join("")}`
          : "";
      })
      .join("") || "<p>Задач пока нет</p>"
@@ -413,13 +524,15 @@ function media(s) {
     .join("");
 }
 function message(j) {
-  const a = agent(j.worker);
+  const a = agent(j.author || j.worker);
   return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
  ${j.events
    .filter((x) => x.startsWith("Корректировка"))
    .map((x) => '<div class="user">' + esc(x) + "</div>")
    .join("")}
- <header>${bot((a || agent(j.target))?.type)}<b>${esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
+ <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
+ ${j.usedModel || j.reviewer ? `<small class="meta">${esc(j.usedModel || j.model)}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
+ ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${j.events.length ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>` : ""}
  <div class="answer">${esc(j.answer)
    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
@@ -523,6 +636,7 @@ async function click(op, id) {
       await api(mode, {
         text: draft.value,
         agent: $("#target").value,
+        model: $("#model").value,
         job: correction?.id,
       });
       draft.value = "";
@@ -535,6 +649,30 @@ async function click(op, id) {
         "project",
         "Создать проект",
       );
+    case "configure":
+      return configure(agent(id));
+    case "catalog": {
+      const form = modal.querySelector("form");
+      const data = id
+        ? await api("catalog", {
+            agent: id,
+            project: form.elements.project?.value || p?.id,
+          })
+        : await api("previewModels", Object.fromEntries(new FormData(form)));
+      if (!form.isConnected) return;
+      $("#models").innerHTML = modelList(data);
+      $("#catalog").innerHTML = data.models.length
+        ? '<label>Каталог<select><option value="">Выберите модель</option>' +
+          modelList(data) +
+          "</select></label>"
+        : "<small>Каталог пуст. Введите ID вручную.</small>";
+      $("#catalog").onchange = (e) => {
+        if (e.target.value) form.elements.model.value = e.target.value;
+      };
+      if (data.quota)
+        $("#quota").innerHTML = limits({ ...agent(id), quota: data.quota });
+      return;
+    }
     case "settings":
       return popup(
         "Правила проекта",
@@ -546,13 +684,13 @@ async function click(op, id) {
             "text",
             false,
           ) +
-          `<small>Контейнер · ${p.box}</small>`,
+          `<label>Независимое ревью новых задач<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled ? "" : "disabled"}>${esc(a.name)} · ${esc(a.model || a.type)}</option>`).join("")}</select></label><p class="hint">Рецензент получает задание, ответ и изменённые файлы. Нужен второй агент. Ревью может расходовать платную квоту.</p><small>Контейнер · ${p.box}</small>`,
         "settings",
       );
     case "github":
       return popup(
         "GitHub",
-        `<p>Используйте токен только для нужного репозитория. Все агенты проекта смогут прочитать его внутри контейнера.</p>` +
+        `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Используйте токен только для нужного репозитория. Все агенты проекта смогут прочитать его внутри контейнера.</p>` +
           field("key", "Токен GitHub", "", "password"),
         "github",
         "Подключить",
@@ -562,7 +700,7 @@ async function click(op, id) {
         "Добавить агента",
         field("name", "Имя") +
           '<label>Подключение<select name="type"><option value="api">OpenAI-совместимый API</option><option value="codex">Codex CLI</option><option value="claude">Claude Code</option></select></label>' +
-          field("model", "Модель", "", "text", false) +
+          '<label>Модель<input name="model" list="models" placeholder="Выберите или введите ID"></label><datalist id="models"></datalist>' +
           '<div id="api">' +
           field(
             "url",
@@ -571,12 +709,22 @@ async function click(op, id) {
             "url",
           ) +
           field("key", "Ключ API", "", "password", false) +
-          "</div><small>Для CLI после добавления откройте инструкцию входа в списке агентов.</small>",
+          button("catalog", "refresh-cw", "Загрузить модели") +
+          '</div><div id="catalog"></div>' +
+          "<small>После добавления откройте настройки агента для загрузки моделей. Для CLI сначала выполните вход через значок терминала.</small>",
         "agent",
         "Добавить",
       );
-      $("[name=type]").onchange = (e) =>
-        ($("#api").hidden = e.target.value !== "api");
+      $("[name=type]").onchange = (e) => {
+        const type = e.target.value;
+        $("#api").hidden = type !== "api";
+        $("[name=model]").value = "";
+        $("#catalog").innerHTML = "";
+        $("#models").innerHTML =
+          type === "claude"
+            ? modelList({ models: ["sonnet", "opus", "haiku"] })
+            : "";
+      };
       return;
     case "access":
       return popup(
@@ -673,6 +821,7 @@ document.oninput = (e) => {
         .includes(e.target.value.toLowerCase());
 };
 document.onchange = (e) => {
+  if (e.target.id === "target") taskModel();
   if (e.target.id === "file" && e.target.files[0])
     upload(e.target.files[0]).catch(warn);
 };
