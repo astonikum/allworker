@@ -15,7 +15,13 @@ test(
   async (t) => {
     const dir = mkdtempSync(tmpdir() + "/aw-");
     const proc = spawn(process.execPath, ["server.js"], {
-      env: { ...process.env, PORT: "4399", AW_DATA: dir, AW_PASSWORD: "test" },
+      env: {
+        ...process.env,
+        PORT: "4399",
+        AW_DATA: dir,
+        AW_PASSWORD: "test",
+        AW_MASTER_KEY: "ef".repeat(32),
+      },
     });
     proc.stderr.pipe(process.stderr);
     t.after(() => {
@@ -79,11 +85,41 @@ test(
     await api("logout");
     await closed;
     await api("login", { password: "test" });
-    let seen = false;
+    let seen = false,
+      reviews = 0;
+    const models = [];
     const mock = createServer(async (req, res) => {
       const chunks = [];
       for await (const c of req) chunks.push(c);
-      const { messages } = JSON.parse(Buffer.concat(chunks));
+      if (req.url === "/v1/models") {
+        return res.end(
+          JSON.stringify({ data: [{ id: "fast" }, { id: "precise" }] }),
+        );
+      }
+      const { messages, tools, model } = JSON.parse(Buffer.concat(chunks));
+      models.push(model);
+      if (req.url === "/review") {
+        assert.equal(tools, undefined);
+        assert.match(messages[1].content, /checked.txt/);
+        assert.match(messages[1].content, /attachment/);
+        reviews++;
+        return res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    reviews === 1
+                      ? "REVISE: Verify edge cases"
+                      : "APPROVE: Verified",
+                },
+              },
+            ],
+          }),
+        );
+      }
+      res.setHeader("x-ratelimit-remaining-requests", "17");
+      res.setHeader("x-ratelimit-limit-requests", "100");
       if (req.url === "/limited") {
         res.writeHead(429);
         return res.end();
@@ -106,7 +142,9 @@ test(
                   function: {
                     name: "shell",
                     arguments: JSON.stringify({
-                      command: "cp input.txt output.txt",
+                      command: prompt.includes("REVIEW_JOB")
+                        ? "cp input.txt checked.txt"
+                        : "cp input.txt output.txt",
                     }),
                   },
                 },
@@ -155,5 +193,44 @@ test(
     await api("correct", { job: first.id, text: "CORRECTED" });
     await until((s) => s.projects[0].jobs.every((j) => j.status === "done"));
     assert.equal((await api("file", { name: "./output.txt" })).trim(), data);
+    const base = "http://127.0.0.1:" + mock.address().port;
+    await api("agent", {
+      type: "api",
+      name: "writer",
+      model: "fast",
+      url: base + "/v1/chat/completions",
+      key: "test-secret",
+    });
+    await api("agent", {
+      type: "api",
+      name: "review",
+      model: "judge",
+      url: base + "/review",
+    });
+    const { agents } = await api("state");
+    const writer = agents[2].id,
+      reviewer = agents[3].id;
+    assert.deepEqual((await api("catalog", { agent: writer })).models, [
+      "fast",
+      "precise",
+    ]);
+    await api("settings", { reviewer, test: "test -f checked.txt" });
+    await api("task", { text: "REVIEW_JOB", agent: writer, model: "precise" });
+    const result = await until(
+      (s) => s.projects[0].jobs.at(-1).status === "done",
+    );
+    assert.equal(reviews, 2);
+    assert.equal(result.agents[2].quota.windows[0].remaining, 17);
+    assert.equal(result.agents[2].model, "fast");
+    assert.deepEqual(models.slice(-6), [
+      "precise",
+      "precise",
+      "judge",
+      "precise",
+      "precise",
+      "judge",
+    ]);
+    assert.match(result.projects[0].jobs.at(-1).verdict, /^APPROVE:/);
+    assert.ok(!JSON.stringify(result).includes("test-secret"));
   },
 );

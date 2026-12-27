@@ -1,22 +1,16 @@
+import { snapshot, review, fingerprint } from "./review.js";
+import { discover } from "./providers.js";
 import { terminals } from "./terminal.js";
 import http from "node:http";
-import { DatabaseSync } from "node:sqlite";
+import { storage } from "./storage.js";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { docker, run, provision, pick, execute } from "./worker.js";
 process.umask(0o077);
 const dir = process.env.AW_DATA || "data";
-mkdirSync(dir, { recursive: true });
-const db = new DatabaseSync(dir + "/state.db");
-db.exec("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, body TEXT)");
-const state = JSON.parse(
-  db.prepare("SELECT body FROM state").get()?.body || "null",
-) || { projects: [], agents: [] };
+const { state, save } = storage(dir);
 const { projects, agents } = state;
-const save = () =>
-  db
-    .prepare("INSERT OR REPLACE INTO state VALUES(1,?)")
-    .run(JSON.stringify(state));
+
 const active = new Map(),
   resetting = new Set();
 const password = process.env.AW_PASSWORD || randomBytes(24).toString("hex");
@@ -35,25 +29,93 @@ const hash = (s) => createHash("sha256").update(s).digest("hex");
 const stamp = () => Date.now();
 for (const p of projects)
   for (const j of p.jobs)
-    if (j.status === "running") {
+    if (j.status === "running" || (j.status === "queued" && j.candidate)) {
+      delete j.baseline;
+      delete j.candidate;
       j.status = "failed";
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
     }
 save();
+async function github(p, key) {
+  const env = ["env", "GH_CONFIG_DIR=/dev/shm/aw-gh"];
+  try {
+    await run(
+      p,
+      [
+        ...env,
+        "gh",
+        "auth",
+        "login",
+        "--hostname",
+        "github.com",
+        "--with-token",
+      ],
+      key,
+    );
+    await run(p, [...env, "gh", "auth", "setup-git"]);
+  } catch {
+    throw Error(
+      "Не удалось подключить GitHub. Проверьте токен и доступность контейнера.",
+    );
+  }
+}
 async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
   j.status = "running";
   j.answer = "";
-  j.agent = a.name;
+  const reviewing = Boolean(j.candidate);
+  if (!reviewing) {
+    j.author = a.id;
+    j.agent = a.name;
+    j.usedModel = j.model || a.model;
+  }
   a.last = stamp();
-  j.attempts++;
+  if (!reviewing) j.attempts++;
   const log = (s) => {
     j.events.push(s);
     save();
   };
-  log(a.name + " · попытка " + j.attempts);
+  log(
+    (reviewing ? "Ревью · " : "") +
+      a.name +
+      " · " +
+      (reviewing ? a.model : j.usedModel || "по умолчанию") +
+      " · попытка " +
+      j.attempts,
+  );
   try {
+    if (reviewing) {
+      const verdict = await review(a, p, j, ctrl.signal, log, j.baseline);
+      if (ctrl.signal.aborted) return;
+      j.verdict = verdict;
+      log(a.name + " · " + verdict);
+      if (verdict.startsWith("APPROVE:")) {
+        j.answer = j.candidate;
+        j.status = "done";
+      } else {
+        j.notes += "\nIndependent review: " + verdict.slice(0, 4000);
+        j.answer = verdict;
+        j.status = j.attempts < 4 ? "queued" : "failed";
+        j.preferred = j.author;
+      }
+      delete j.candidate;
+      return;
+    }
+    if (j.reviewer && !j.baseline) {
+      const [before] = await snapshot(p, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      j.baseline = before;
+      save();
+    }
+    if (p.githubKey) {
+      try {
+        await run(p, ["test", "-s", "/dev/shm/aw-gh/hosts.yml"]);
+      } catch {
+        await github(p, p.githubKey);
+      }
+      if (ctrl.signal.aborted) return;
+    }
     let result = await execute(a, p, j, ctrl.signal, log);
     if (ctrl.signal.aborted) return;
     if (/^QUESTION:/i.test(result)) {
@@ -85,8 +147,19 @@ async function work(p, j, a) {
       j.answer = result;
       j.status = j.attempts < 4 ? "queued" : "failed";
     } else {
-      j.answer = result.replace(/^DONE:\s*/i, "");
-      j.status = "done";
+      const answer = result.replace(/^DONE:\s*/i, "");
+      check(answer, "Пустой результат задачи");
+      if (j.reviewer) {
+        const [manifest] = await snapshot(p, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        j.fingerprint = fingerprint(manifest);
+        j.candidate = answer;
+        j.status = "queued";
+        log("Ожидает независимого ревью");
+      } else {
+        j.answer = answer;
+        j.status = "done";
+      }
     }
   } catch (e) {
     if (ctrl.signal.aborted) return;
@@ -95,16 +168,34 @@ async function work(p, j, a) {
         e.message,
       )
     ) {
-      a.until = stamp() + Math.min(86400, e.delay > 0 ? e.delay : 300) * 1000;
+      const reset = a.quota?.windows.find(
+        (w) => (w.used >= 100 || w.status === "rejected") && w.reset > stamp(),
+      )?.reset;
+      a.until =
+        e.delay > 0 ? stamp() + e.delay * 1000 : reset || stamp() + 300000;
       log(a.name + " · лимит до " + new Date(a.until).toISOString());
-      j.status = j.attempts < 4 ? "queued" : "failed";
+      if (reviewing) j.reviewLimits = (j.reviewLimits || 0) + 1;
+      j.status =
+        (reviewing ? j.reviewLimits : j.attempts) < 4 ? "queued" : "failed";
       j.answer = "Лимит провайдера";
     } else {
       j.status = "failed";
       j.answer = e.message;
     }
   } finally {
+    if (["failed", "done", "cancelled"].includes(j.status)) {
+      delete j.baseline;
+      delete j.candidate;
+    }
     active.delete(p.id);
+    if (a.type === "codex" && !ctrl.signal.aborted) {
+      discover(a, p, run)
+        .then((models) => {
+          a.models = models;
+          save();
+        })
+        .catch(() => {});
+    }
     save();
   }
 }
@@ -134,6 +225,7 @@ async function reset(p, j) {
   save();
   try {
     await docker(["restart", p.box]);
+    if (p.githubKey) await github(p, p.githubKey);
   } catch (e) {
     j.status = "failed";
     j.answer = e.message;
@@ -145,7 +237,20 @@ async function reset(p, j) {
 }
 async function action(b) {
   if (b.op === "state")
-    return { projects, agents: agents.map(({ key, ...a }) => a) };
+    return {
+      projects: projects.map(({ githubKey, jobs, ...p }) => ({
+        ...p,
+        legacyGithub: Boolean(p.github && !githubKey),
+        jobs: jobs.map(({ candidate, baseline, ...j }) => ({
+          ...j,
+          reviewing: Boolean(candidate),
+        })),
+      })),
+      agents: agents.map(({ key, url, ...a }) => ({
+        ...a,
+        hasKey: Boolean(key),
+      })),
+    };
   if (b.op === "project") {
     const id = randomUUID();
     const p = {
@@ -177,6 +282,8 @@ async function action(b) {
         a.model &&
           !u.username &&
           !u.password &&
+          !u.hash &&
+          !u.search &&
           (u.protocol === "https:" ||
             (u.protocol === "http:" &&
               ["127.0.0.1", "localhost"].includes(u.hostname))),
@@ -185,12 +292,58 @@ async function action(b) {
       a.url = u.href;
       a.key = b.key ? str(b.key, 4096) : "";
     }
+    if (a.type === "claude") a.models = ["sonnet", "opus", "haiku"];
     agents.push(a);
     return;
   }
   const a = agents.find((a) => a.id === b.agent);
+  if (b.op === "configure") {
+    check(a);
+    const model = b.model ? str(b.model, 160) : "";
+    check(a.type !== "api" || model, "Укажите модель");
+    check(
+      !projects.some((p) =>
+        p.jobs.some((j) => j.worker === a.id && j.status === "running"),
+      ),
+      "Агент занят",
+    );
+    if (b.key && a.type === "api") {
+      a.key = str(b.key, 4096);
+      delete a.quota;
+      a.until = 0;
+    }
+    a.model = model;
+    return;
+  }
+  if (b.op === "catalog") {
+    const project = projects.find((p) => p.id === b.project);
+    check(
+      a && (a.type !== "codex" || project),
+      "Для Codex выберите проект с авторизацией",
+    );
+    const values = await discover(a, project, run);
+    a.models = [
+      ...new Set(
+        values.filter(
+          (x) => typeof x === "string" && x.length <= 160 && x.trim(),
+        ),
+      ),
+    ];
+    return { models: a.models, quota: a.quota };
+  }
   if (b.op === "toggle") {
     check(a);
+    check(
+      !a.enabled ||
+        !projects.some((p) =>
+          p.jobs.some(
+            (j) =>
+              j.reviewer === a.id &&
+              ["running", "queued", "question"].includes(j.status),
+          ),
+        ),
+      "Агент назначен рецензентом незавершённых задач",
+    );
     a.enabled = !a.enabled;
     return;
   }
@@ -199,17 +352,38 @@ async function action(b) {
   if (b.op === "settings") {
     const rules = b.rules ? str(b.rules, 8000) : "",
       test = b.test ? str(b.test, 500) : "";
-    check(!active.has(p.id), "Дождитесь завершения задачи");
-    Object.assign(p, { rules, test });
+    check(
+      !active.has(p.id) && !p.jobs.some((j) => j.candidate),
+      "Дождитесь завершения задачи или ревью",
+    );
+    check(
+      !b.reviewer || agents.some((r) => r.id === b.reviewer && r.enabled),
+      "Выберите активного рецензента",
+    );
+    Object.assign(p, { rules, test, reviewer: b.reviewer || "" });
     return;
   }
   if (b.op === "task") {
     check(!b.agent || a);
+    check(!b.model || a, "Выберите исполнителя для этой модели");
+    if (p.reviewer) {
+      check(
+        a?.id !== p.reviewer &&
+          agents.some((r) => r.id !== p.reviewer && r.enabled),
+        "Рецензент и исполнитель должны быть разными агентами",
+      );
+      check(
+        agents.some((r) => r.id === p.reviewer && r.enabled),
+        "Рецензент отключён",
+      );
+    }
     p.jobs.push({
       id: randomUUID(),
       time: stamp(),
       text: str(b.text, 16000),
       target: a?.id,
+      model: b.model ? str(b.model, 160) : a?.model,
+      reviewer: p.reviewer,
       status: "queued",
       notes: "",
       events: [],
@@ -250,12 +424,9 @@ async function action(b) {
     return b.op === "files" ? JSON.parse(result) : result;
   }
   if (b.op === "github") {
-    await run(
-      p,
-      ["gh", "auth", "login", "--hostname", "github.com", "--with-token"],
-      str(b.key, 1024),
-    );
-    await run(p, ["gh", "auth", "setup-git"]);
+    const key = str(b.key, 1024);
+    await github(p, key);
+    p.githubKey = key;
     p.github = true;
     return;
   }
@@ -277,7 +448,10 @@ async function action(b) {
     j.notes += "\n" + j.answer + "\nUser correction: " + message;
     j.events.push("Корректировка · " + message);
     const running = j.status === "running";
-    if (running) j.preferred = j.worker;
+    if (running) j.preferred = j.author;
+    delete j.candidate;
+    delete j.verdict;
+    j.reviewLimits = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
@@ -286,7 +460,14 @@ async function action(b) {
   }
   if (b.op === "retry" && ["failed", "cancelled"].includes(j.status)) {
     check(!active.has(p.id), "Контейнер занят");
+    check(
+      !j.reviewer || agents.some((r) => r.id === j.reviewer && r.enabled),
+      "Включите рецензента для повтора",
+    );
     await reset(p, j);
+    delete j.candidate;
+    delete j.verdict;
+    j.reviewLimits = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
@@ -298,6 +479,8 @@ async function action(b) {
   ) {
     const running = j.status === "running";
     j.status = "cancelled";
+    delete j.baseline;
+    delete j.candidate;
     if (running) await reset(p, j);
     return;
   }

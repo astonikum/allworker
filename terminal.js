@@ -26,6 +26,7 @@ export function terminals(server, authorize) {
       const proc = spawn("docker", [
         "exec",
         "-i",
+        ...(project.githubKey ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"] : []),
         project.box,
         "python3",
         "-c",
