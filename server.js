@@ -217,6 +217,14 @@ async function action(b) {
     });
     return;
   }
+  if (["repos", "git", "diff"].includes(b.op)) {
+    const output = await run(
+      p,
+      ["timeout", "35", "python3", "-c", readFileSync("gitview.py", "utf8")],
+      JSON.stringify(b),
+    );
+    return JSON.parse(output);
+  }
   if (b.op === "screen")
     return run(p, [
       "bash",
@@ -361,7 +369,12 @@ http
         return res.end("{}");
       }
       const value = await action(b);
-      if (!["state", "files", "file", "screen"].includes(b.op)) save();
+      if (
+        !["state", "files", "file", "screen", "repos", "git", "diff"].includes(
+          b.op,
+        )
+      )
+        save();
       res.end(JSON.stringify(value ?? {}));
     } catch (e) {
       res.statusCode = 400;

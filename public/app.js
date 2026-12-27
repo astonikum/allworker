@@ -30,6 +30,69 @@ let folder = ".",
   sort = "name",
   reverse = false,
   tiles = false;
+let repos = [],
+  repo,
+  gitData,
+  historyTab = false;
+async function openGit(path) {
+  if (path === undefined) {
+    repos = await api("repos");
+    if (!repos.length)
+      return popup(
+        "Git",
+        "<p>В проекте ещё нет репозиториев. Попросите агента выполнить git init или клонировать репозиторий в /work.</p>" +
+          button("github", "key-round", "Подключить GitHub"),
+      );
+    path = repos[0];
+  }
+  const data = await api("git", { repo: path });
+  repo = path;
+  gitData = data;
+  if (!browser.open) browser.showModal();
+  await renderGit();
+}
+async function renderGit() {
+  if ($("[role=alert]")) document.body.append($("[role=alert]"));
+  const { history, branch, changes } = gitData;
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", "GitHub")}</header>
+ <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${icon("git-branch")}${esc(branch)}</div>
+ <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения " + changes.length)}${button("history", "history", "История")}</div>
+ ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<small>${sha.slice(0, 7)} · ${esc(author)} · ${esc(date)}</small></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code>${esc(f.name)}</button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
+  $("#repo").onchange = (e) => openGit(e.target.value).catch(warn);
+  browser
+    .querySelector("[data-op=" + (historyTab ? "history" : "changes") + "]")
+    .classList.add("selected");
+  refresh();
+  const first = browser.querySelector(".git section>button");
+  if (first) await patch(first.dataset.op, first.dataset.id);
+}
+async function patch(op, id) {
+  const panel = $("#patch");
+  browser
+    .querySelectorAll(".git section>button")
+    .forEach((el) => el.classList.toggle("selected", el.dataset.id === id));
+  panel.textContent = "Загрузка…";
+  const body = await api("diff", {
+    repo,
+    ...(op === "commit" ? { commit: id } : { file: id }),
+  });
+  if (browser.querySelector(".git section>button.selected")?.dataset.id !== id)
+    return;
+  panel.innerHTML =
+    "<b>" +
+    esc(id) +
+    "</b><pre>" +
+    body
+      .split("\n")
+      .map(
+        (line) =>
+          `<span class="${line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : line.startsWith("@@") ? "range" : ""}">${esc(line) || " "}</span>`,
+      )
+      .join("") +
+    "</pre>";
+  panel.scrollTop = 0;
+}
+
 async function explore(path) {
   const items = await api("files", { name: path });
   folder = path;
@@ -186,7 +249,7 @@ async function sync(force = false) {
  ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
  <footer>${icon("hard-drive")}<span>Личный сервер<small>Allworker</small></span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
-  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${button("github", "git-branch", p.github ? "Подключён" : "GitHub")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
+  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   refresh();
   if ($("#draft")) {
     $("#draft").value = text || "";
@@ -305,6 +368,18 @@ async function click(op, id) {
       break;
     case "queue":
       return;
+    case "git":
+      historyTab = false;
+      return openGit();
+    case "gitRefresh":
+      return openGit(repo);
+    case "changes":
+    case "history":
+      historyTab = op === "history";
+      return renderGit();
+    case "commit":
+    case "diff":
+      return patch(op, id);
     case "files":
       return explore(".");
     case "dir":

@@ -42,6 +42,14 @@ test(
       await docker(["rm", "-f", box]);
       await docker(["volume", "rm", box]);
     });
+    await docker([
+      "exec",
+      box,
+      "sh",
+      "-ec",
+      "git init -q && git init -q nested && git -c user.name=test -c user.email=test@example.org commit -q --allow-empty -m initial",
+    ]);
+    assert.deepEqual(await api("repos"), [".", "nested"]);
     let seen = false;
     const mock = createServer(async (req, res) => {
       const chunks = [];
@@ -93,6 +101,13 @@ test(
     await api("upload", { name: "input.txt", data });
     assert.ok((await api("files")).some((f) => f.name === "input.txt"));
     assert.ok((await api("screen")).startsWith("iVBOR"));
+    const status = await api("git", { repo: "." });
+    assert.equal(status.history[0][3], "initial");
+    assert.ok(status.changes.some((f) => f.name === "input.txt"));
+    assert.match(
+      await api("diff", { repo: ".", file: "input.txt" }),
+      /\+attachment/,
+    );
     await api("settings", { test: "test -f output.txt" });
     await api("task", { text: "WAIT" });
     await api("task", { text: "SECOND" });

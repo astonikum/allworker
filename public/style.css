@@ -716,3 +716,94 @@ dialog [role="alert"] {
     gap: 0;
   }
 }
+#repo {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 14px;
+  background: white;
+  margin-right: 22px;
+  max-width: 60vw;
+}
+.git {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+  margin: 0 4vw 3vh;
+  min-height: 0;
+  flex: 1;
+  border-top: 1px solid var(--line);
+}
+.git section {
+  padding-right: 14px;
+  overflow: auto;
+  border-right: 1px solid var(--line);
+}
+.git section > button {
+  width: 100%;
+  justify-content: start;
+  padding: 13px 10px;
+}
+.git code {
+  white-space: pre;
+  font-size: 13px;
+}
+.git p {
+  color: var(--muted);
+}
+#patch {
+  overflow: auto;
+  max-width: 100%;
+  width: 100%;
+  padding: 22px 24px;
+  overflow-wrap: anywhere;
+}
+#patch pre {
+  font:
+    13px/1.65 ui-monospace,
+    monospace;
+  white-space: pre;
+  min-width: max-content;
+}
+#patch span {
+  display: block;
+  padding: 0 10px;
+}
+.plus {
+  background: #e5f7ea;
+  color: #14633a;
+}
+.minus {
+  background: #ffebed;
+  color: #9e303a;
+}
+.range {
+  background: var(--tint);
+  color: var(--blue);
+}
+@media (max-width: 760px) {
+  .git {
+    grid-template-columns: 100%;
+    grid-template-rows: minmax(0, 32%) 1fr;
+  }
+  .git section {
+    border: none;
+    border-bottom: 1px solid var(--line);
+    padding: 0;
+  }
+  #patch {
+    padding: 16px 0;
+  }
+  #repo {
+    margin-right: 5px;
+  }
+}
+#repo {
+  width: auto;
+  min-width: 150px;
+  margin-bottom: 0;
+}
+.path {
+  gap: 8px;
+}
+.git section .tabs {
+  gap: 0;
+}
