@@ -1,3 +1,4 @@
+import WebSocket from "ws";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -50,6 +51,34 @@ test(
       "git init -q && git init -q nested && git -c user.name=test -c user.email=test@example.org commit -q --allow-empty -m initial",
     ]);
     assert.deepEqual(await api("repos"), [".", "nested"]);
+    const url = "ws://127.0.0.1:4399/terminal?project=" + project + "&folder=";
+    const origin = "http://127.0.0.1:4399";
+    const options = { origin, headers: { cookie } };
+    for (const [folder, params] of [
+      ["nested", { origin }],
+      ["nested", { ...options, origin: "https://other.invalid" }],
+      ["../", options],
+    ]) {
+      const ws = new WebSocket(url + folder, params);
+      const [error] = await once(ws, "error");
+      assert.match(error.message, /403/);
+    }
+    const session = new WebSocket(url + "nested", options);
+    let output = "";
+    session.on("message", (chunk) => (output += chunk));
+    await once(session, "open");
+    session.send("[30,88]");
+    session.send(JSON.stringify("pwd; stty size; cd ..; sleep 60\r"));
+    await until(() => output.includes("/work/nested\r\n30 88"));
+    await wait(100);
+    session.send(JSON.stringify("\x03"));
+    await wait(100);
+    session.send(JSON.stringify("pwd; echo $((123 + 456))\r"));
+    await until(() => output.includes("/work\r\n579"));
+    const closed = once(session, "close");
+    await api("logout");
+    await closed;
+    await api("login", { password: "test" });
     let seen = false;
     const mock = createServer(async (req, res) => {
       const chunks = [];

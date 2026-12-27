@@ -1,3 +1,4 @@
+import { terminals } from "./terminal.js";
 import http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
@@ -304,6 +305,9 @@ async function action(b) {
 }
 const assets = {
   "/": "public/index.html",
+  "/xterm.js": "node_modules/@xterm/xterm/lib/xterm.js",
+  "/xterm.css": "node_modules/@xterm/xterm/css/xterm.css",
+  "/fit.js": "node_modules/@xterm/addon-fit/lib/addon-fit.js",
   "/app.js": "public/app.js",
   "/style.css": "public/style.css",
   "/icons.js": "node_modules/lucide/dist/umd/lucide.min.js",
@@ -313,77 +317,92 @@ for (const l of ["latin", "cyrillic"])
     "node_modules/@fontsource-variable/onest/files/onest-" +
     l +
     "-wght-normal.woff2";
-http
-  .createServer(async (req, res) => {
+function origin(req) {
+  const host = req.headers.host;
+  if (["localhost:" + port, "127.0.0.1:" + port].includes(host))
+    return "http://" + host;
+  if (process.env.AW_ORIGIN === "https://" + host) return process.env.AW_ORIGIN;
+}
+const loggedIn = (req) => req.headers.cookie?.split("; ").includes(cookie);
+const server = http.createServer(async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const site = origin(req);
+    check(site);
     res.setHeader(
       "Content-Security-Policy",
-      "default-src 'self'; img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'",
+      `default-src 'self'; connect-src 'self' ${site.replace(/^http/, "ws")}; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'`,
     );
-    res.setHeader("Cache-Control", "no-store");
-    try {
-      check(
-        ["localhost:" + port, "127.0.0.1:" + port].includes(req.headers.host) ||
-          process.env.AW_ORIGIN === "https://" + req.headers.host,
+    if (Object.hasOwn(assets, req.url)) {
+      const f = assets[req.url];
+      res.setHeader(
+        "Content-Type",
+        {
+          js: "text/javascript",
+          html: "text/html",
+          css: "text/css",
+          woff2: "font/woff2",
+        }[f.split(".").pop()],
       );
-      if (Object.hasOwn(assets, req.url)) {
-        const f = assets[req.url];
-        res.setHeader(
-          "Content-Type",
-          {
-            js: "text/javascript",
-            html: "text/html",
-            css: "text/css",
-            woff2: "font/woff2",
-          }[f.split(".").pop()],
-        );
-        return res.end(readFileSync(f));
-      }
-      check(
-        req.method === "POST" &&
-          req.url === "/api" &&
-          req.headers["content-type"] === "application/json",
-      );
-      const chunks = [];
-      let n = 0;
-      for await (const chunk of req) {
-        check((n += chunk.length) < 17000000, "Файл слишком большой");
-        chunks.push(chunk);
-      }
-      const b = JSON.parse(Buffer.concat(chunks));
-      res.setHeader("Content-Type", "application/json");
-      if (b.op === "login" && hash(str(b.password, 512)) === hash(password)) {
-        res.setHeader(
-          "Set-Cookie",
-          cookie +
-            "; HttpOnly; SameSite=Strict; Path=/" +
-            (process.env.AW_ORIGIN ? "; Secure" : ""),
-        );
-        return res.end("{}");
-      }
-      if (!req.headers.cookie?.split("; ").includes(cookie)) {
-        res.statusCode = 401;
-        return res.end("{}");
-      }
-      if (b.op === "logout") {
-        cookie = "aw=" + randomUUID();
-        return res.end("{}");
-      }
-      const value = await action(b);
-      if (
-        !["state", "files", "file", "screen", "repos", "git", "diff"].includes(
-          b.op,
-        )
-      )
-        save();
-      res.end(JSON.stringify(value ?? {}));
-    } catch (e) {
-      res.statusCode = 400;
-      res.end(JSON.stringify({ error: e.message.slice(-1200) }));
+      return res.end(readFileSync(f));
     }
-  })
-  .listen(port, "127.0.0.1", () =>
-    console.log(
-      "http://127.0.0.1:" + port,
-      process.env.AW_PASSWORD ? "" : "Пароль на этот запуск " + password,
-    ),
-  );
+    check(
+      req.method === "POST" &&
+        req.url === "/api" &&
+        req.headers["content-type"] === "application/json",
+    );
+    const chunks = [];
+    let n = 0;
+    for await (const chunk of req) {
+      check((n += chunk.length) < 17000000, "Файл слишком большой");
+      chunks.push(chunk);
+    }
+    const b = JSON.parse(Buffer.concat(chunks));
+    res.setHeader("Content-Type", "application/json");
+    if (b.op === "login" && hash(str(b.password, 512)) === hash(password)) {
+      res.setHeader(
+        "Set-Cookie",
+        cookie +
+          "; HttpOnly; SameSite=Strict; Path=/" +
+          (process.env.AW_ORIGIN ? "; Secure" : ""),
+      );
+      return res.end("{}");
+    }
+    if (!loggedIn(req)) {
+      res.statusCode = 401;
+      return res.end("{}");
+    }
+    if (b.op === "logout") {
+      cookie = "aw=" + randomUUID();
+      disconnect();
+      return res.end("{}");
+    }
+    const value = await action(b);
+    if (
+      !["state", "files", "file", "screen", "repos", "git", "diff"].includes(
+        b.op,
+      )
+    )
+      save();
+    res.end(JSON.stringify(value ?? {}));
+  } catch (e) {
+    res.statusCode = 400;
+    res.end(JSON.stringify({ error: e.message.slice(-1200) }));
+  }
+});
+const disconnect = terminals(server, (req, id) => {
+  if (
+    !loggedIn(req) ||
+    !req.headers.origin ||
+    req.headers.origin !== origin(req) ||
+    resetting.has(id)
+  )
+    return;
+  return projects.find((p) => p.id === id);
+});
+server.listen(port, "127.0.0.1", () =>
+  console.log(
+    "http://127.0.0.1:" + port,
+    process.env.AW_PASSWORD ? "" : "Пароль на этот запуск " + password,
+  ),
+);
