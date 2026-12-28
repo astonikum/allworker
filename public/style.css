@@ -70,6 +70,10 @@ svg {
 .lucide {
   width: 18px;
   height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   stroke-width: 1.75;
 }
 header {
@@ -414,7 +418,6 @@ dialog {
 }
 dialog::backdrop {
   background: #1b1b3840;
-  backdrop-filter: blur(4px);
 }
 dialog header {
   justify-content: space-between;
@@ -1013,5 +1016,16 @@ dialog [role="alert"] {
   }
   .connection .line .bot {
     width: 28px;
+  }
+}
+.connection [data-op="access"] {
+  color: var(--blue);
+}
+.connection small:empty {
+  display: none;
+}
+@media (max-width: 600px) {
+  .connection .line:has([title="Войти"]) {
+    grid-template-columns: 32px minmax(0, 1fr) 64px 36px 36px;
   }
 }

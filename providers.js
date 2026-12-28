@@ -109,12 +109,10 @@ export function claudeData(a, p, output) {
   if (result?.is_error || !result) throw Error("Ошибка Claude Code");
   return result.result;
 }
-export async function discover(a, p, run) {
+export async function discover(a, cliRun) {
   if (a.type === "claude") return ["sonnet", "opus", "haiku"];
   if (a.type === "codex") {
-    const raw = await run(p, [
-      "env",
-      "HOME=/home/node/" + a.id,
+    const raw = await cliRun(a, null, [
       "timeout",
       "25",
       "python3",
@@ -122,7 +120,7 @@ export async function discover(a, p, run) {
       script,
     ]);
     const { windows, models } = codexData(JSON.parse(raw));
-    a.quota = { project: p.id, at: Date.now(), windows };
+    a.quota = { at: Date.now(), windows };
     const reset = Math.max(
       0,
       ...windows

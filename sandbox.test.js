@@ -17,6 +17,7 @@ test(
     const proc = spawn(process.execPath, ["server.js"], {
       env: {
         ...process.env,
+        AW_USER: "test-owner",
         PORT: "4399",
         AW_DATA: dir,
         AW_PASSWORD: "test",
@@ -42,8 +43,13 @@ test(
       assert.equal(res.status, 200, data.error);
       return data;
     }
-    await api("login", { password: "test" });
-    project = (await api("project", { name: "Test" })).id;
+    await api("login", { username: "test-owner", password: "test" });
+    const { revision } = await api("state");
+    assert.deepEqual(await api("state", { revision }), { revision });
+    const created = await api("project", { name: "Test", withState: true });
+    project = created.id;
+    assert.equal(created.state.projects[0].id, project);
+    assert.ok(created.state.revision > revision);
     const box = "aw-" + project;
     t.after(async () => {
       await docker(["rm", "-f", box]);
@@ -84,7 +90,7 @@ test(
     const closed = once(session, "close");
     await api("logout");
     await closed;
-    await api("login", { password: "test" });
+    await api("login", { username: "test-owner", password: "test" });
     let seen = false,
       reviews = 0;
     const models = [];
@@ -239,5 +245,31 @@ test(
     );
     assert.match(changed.projects[0].jobs.at(-1).answer, /Файлы изменились/);
     assert.equal(reviews, 2);
+  },
+);
+
+test(
+  "one CLI profile works across two isolated projects without leaving auth behind",
+  { skip: !process.env.AW_SANDBOX_TEST, timeout: 60000 },
+  async (t) => {
+    const { provision, cliRun } = await import("./worker.js");
+    const cli = { type: "codex", auth: { tokens: { access_token: "sample" } } };
+    for (let i = 0; i < 2; i++) {
+      const p = { box: "aw-profile-" + process.pid + "-" + i };
+      await provision(p);
+      t.after(async () => {
+        await docker(["rm", "-f", p.box]);
+        await docker(["volume", "rm", p.box]);
+      });
+      const home = (
+        await cliRun(cli, p, [
+          "sh",
+          "-ec",
+          `test ! -e local-file; touch local-file; test "$(jq -r .tokens.access_token "$HOME/.codex/auth.json")" = sample; echo "$HOME"`,
+        ])
+      ).trim();
+      assert.match(home, /^\/dev\/shm\//);
+      await docker(["exec", p.box, "test", "!", "-e", home]);
+    }
   },
 );

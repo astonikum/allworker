@@ -1,4 +1,5 @@
 import { headers, readHeaders, claudeData } from "./providers.js";
+import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 export function docker(args, input = "", signal) {
   return new Promise((resolve, reject) => {
@@ -38,6 +39,51 @@ export const run = (p, args, input, signal) =>
     input,
     signal,
   );
+const profile = readFileSync("profile.py", "utf8");
+export const isolated = [
+  "run",
+  "--rm",
+  "-i",
+  "--pull=never",
+  "--security-opt",
+  "no-new-privileges",
+  "--cap-drop",
+  "ALL",
+  "--memory",
+  "384m",
+  "--cpus",
+  "0.5",
+  "--pids-limit",
+  "96",
+  "--tmpfs",
+  "/home/node:uid=1000,gid=1000,mode=0700",
+  "allworker:local",
+];
+export const ready = (a) => !a.type || a.type === "api" || Boolean(a.auth);
+export async function cliRun(a, p, args, input = "", signal) {
+  if (!a.auth) throw Error("Войдите в разделе «Агенты»");
+  const cmd = ["python3", "-c", profile];
+  const initial = a.auth;
+  const payload = JSON.stringify({ type: a.type, auth: initial, args, input });
+  let raw;
+  try {
+    raw = p
+      ? await run(p, cmd, payload, signal)
+      : await docker([...isolated, ...cmd], payload, signal);
+  } catch {
+    throw Error("CLI недоступен. Проверьте контейнер.");
+  }
+  const [auth, code, stdout, stderr] = JSON.parse(raw);
+  if (
+    auth &&
+    a.auth === initial &&
+    JSON.stringify(auth) !== JSON.stringify(initial)
+  )
+    a.auth = auth;
+  if (code !== 0)
+    throw Object.assign(new Error(stderr || "Ошибка CLI"), { output: stdout });
+  return stdout;
+}
 export async function provision(p) {
   await docker([
     "run",
@@ -50,9 +96,9 @@ export async function provision(p) {
     "--name",
     p.box,
     "--cpus",
-    "2",
+    process.env.AW_PROJECT_CPUS || "2",
     "--memory",
-    "3g",
+    process.env.AW_PROJECT_MEMORY || "3g",
     "--pids-limit",
     "512",
     "--shm-size",
@@ -70,6 +116,7 @@ export function pick(agents, job, busy, now = Date.now()) {
   return agents
     .filter(
       (a) =>
+        ready(a) &&
         a.enabled &&
         a.until <= now &&
         !busy.has(a.id) &&
@@ -180,7 +227,6 @@ export async function execute(a, p, j, signal, log, reviewPrompt) {
   if (a.type === "api")
     answer = await api(a, p, prompt, signal, log, model, reviewing);
   else {
-    await run(p, ["mkdir", "-p", "/home/node/" + a.id], undefined, signal);
     const args =
       a.type === "codex"
         ? [
@@ -216,11 +262,12 @@ export async function execute(a, p, j, signal, log, reviewPrompt) {
     if (model) args.push("--model", model);
     if (a.type === "codex") args.push("-");
     try {
-      answer = await run(
+      answer = await cliRun(
+        a,
         p,
         [
           "env",
-          "HOME=/home/node/" + a.id,
+
           "GH_CONFIG_DIR=" +
             (p.githubKey ? "/dev/shm/aw-gh" : "/home/node/.config/gh"),
           "GIT_CONFIG_GLOBAL=/home/node/.gitconfig",

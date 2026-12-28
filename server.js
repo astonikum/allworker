@@ -1,19 +1,55 @@
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover } from "./providers.js";
 import { terminals } from "./terminal.js";
+import { icons } from "lucide";
 import http from "node:http";
+import { gzipSync } from "node:zlib";
+import https from "node:https";
 import { storage } from "./storage.js";
-import { randomUUID, randomBytes, createHash } from "node:crypto";
+import {
+  randomUUID,
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
 import { readFileSync } from "node:fs";
-import { docker, run, provision, pick, execute } from "./worker.js";
+import {
+  docker,
+  run,
+  provision,
+  pick,
+  execute,
+  ready,
+  cliRun,
+} from "./worker.js";
 process.umask(0o077);
 const dir = process.env.AW_DATA || "data";
-const { state, save } = storage(dir);
+const { state, save: persist } = storage(dir);
+let revision = 0;
+function save() {
+  persist();
+  revision++;
+}
 const { projects, agents } = state;
 
 const active = new Map(),
   resetting = new Set();
+const account = process.env.AW_ACCOUNT_FILE
+  ? JSON.parse(readFileSync(process.env.AW_ACCOUNT_FILE, "utf8"))
+  : null;
 const password = process.env.AW_PASSWORD || randomBytes(24).toString("hex");
+const username = account?.username || process.env.AW_USER || "";
+const salt = account?.salt || randomUUID();
+const digest = account
+  ? Buffer.from(account.digest, "hex")
+  : scryptSync(password, salt, 32);
+if (account && (!username || digest.length !== 32 || !account.salt))
+  throw Error("Некорректная запись владельца");
+const failures = new Map();
+setInterval(() => {
+  for (const [ip, entry] of failures)
+    if (entry.until <= Date.now()) failures.delete(ip);
+}, 60000).unref();
 let cookie = "aw=" + randomUUID();
 const port = Number(process.env.PORT || 4310);
 const check = (ok, message = "Некорректный запрос") => {
@@ -25,7 +61,7 @@ const str = (v, max = 100) => {
   );
   return v.trim();
 };
-const hash = (s) => createHash("sha256").update(s).digest("hex");
+
 const stamp = () => Date.now();
 for (const p of projects)
   for (const j of p.jobs)
@@ -193,7 +229,7 @@ async function work(p, j, a) {
     }
     active.delete(p.id);
     if (a.type === "codex" && !ctrl.signal.aborted) {
-      discover(a, p, run)
+      discover(a, cliRun)
         .then((models) => {
           a.models = models;
           save();
@@ -241,20 +277,24 @@ async function reset(p, j) {
 }
 async function action(b) {
   if (b.op === "state")
-    return {
-      projects: projects.map(({ githubKey, jobs, ...p }) => ({
-        ...p,
-        legacyGithub: Boolean(p.github && !githubKey),
-        jobs: jobs.map(({ candidate, baseline, fingerprint, ...j }) => ({
-          ...j,
-          reviewing: Boolean(candidate),
-        })),
-      })),
-      agents: agents.map(({ key, url, ...a }) => ({
-        ...a,
-        hasKey: Boolean(key),
-      })),
-    };
+    return b.revision === revision
+      ? { revision }
+      : {
+          revision,
+          projects: projects.map(({ githubKey, jobs, ...p }) => ({
+            ...p,
+            legacyGithub: Boolean(p.github && !githubKey),
+            jobs: jobs.map(({ candidate, baseline, fingerprint, ...j }) => ({
+              ...j,
+              reviewing: Boolean(candidate),
+            })),
+          })),
+          agents: agents.map(({ key, url, auth, ...a }) => ({
+            connected: a.type === "api" || Boolean(auth),
+            ...a,
+            hasKey: Boolean(key),
+          })),
+        };
   if (b.op === "project") {
     const id = randomUUID();
     const p = {
@@ -298,7 +338,7 @@ async function action(b) {
     }
     if (b.op === "previewModels") {
       check(a.type === "api");
-      return { models: await discover(a, null, run) };
+      return { models: await discover(a, cliRun) };
     }
     if (a.type === "api" && Array.isArray(b.models))
       a.models = b.models
@@ -329,12 +369,8 @@ async function action(b) {
     return;
   }
   if (b.op === "catalog") {
-    const project = projects.find((p) => p.id === b.project);
-    check(
-      a && (a.type !== "codex" || project),
-      "Для Codex выберите проект с авторизацией",
-    );
-    const values = await discover(a, project, run);
+    check(a && ready(a), "Сначала подключите агента");
+    const values = await discover(a, cliRun);
     a.models = [
       ...new Set(
         values.filter(
@@ -370,23 +406,24 @@ async function action(b) {
       "Дождитесь завершения задачи или ревью",
     );
     check(
-      !b.reviewer || agents.some((r) => r.id === b.reviewer && r.enabled),
+      !b.reviewer ||
+        agents.some((r) => r.id === b.reviewer && ready(r) && r.enabled),
       "Выберите активного рецензента",
     );
     Object.assign(p, { rules, test, reviewer: b.reviewer || "" });
     return;
   }
   if (b.op === "task") {
-    check(!b.agent || a);
+    check(!b.agent || (a && ready(a)), "Подключите агента");
     check(!b.model || a, "Выберите исполнителя для этой модели");
     if (p.reviewer) {
       check(
         a?.id !== p.reviewer &&
-          agents.some((r) => r.id !== p.reviewer && r.enabled),
+          agents.some((r) => r.id !== p.reviewer && ready(r) && r.enabled),
         "Рецензент и исполнитель должны быть разными агентами",
       );
       check(
-        agents.some((r) => r.id === p.reviewer && r.enabled),
+        agents.some((r) => r.id === p.reviewer && ready(r) && r.enabled),
         "Рецензент отключён",
       );
     }
@@ -505,25 +542,52 @@ const assets = {
   "/fit.js": "node_modules/@xterm/addon-fit/lib/addon-fit.js",
   "/app.js": "public/app.js",
   "/style.css": "public/style.css",
-  "/icons.js": "node_modules/lucide/dist/umd/lucide.min.js",
 };
 for (const l of ["latin", "cyrillic"])
   assets["/" + l + ".woff2"] =
     "node_modules/@fontsource-variable/onest/files/onest-" +
     l +
     "-wght-normal.woff2";
+// Only ship the Lucide glyphs referenced by name in the UI.
+function clientScript(file) {
+  const script = readFileSync(file, "utf8");
+  const glyphs = {};
+  for (const [, name] of script.matchAll(/"([a-z][a-z0-9-]*)"/g)) {
+    const key = name.replace(/(?:^|-)([a-z0-9])/g, (_, c) => c.toUpperCase());
+    if (!Object.hasOwn(icons, key)) continue;
+    glyphs[name] = icons[key]
+      .map(
+        ([tag, attrs]) =>
+          `<${tag} ${Object.entries(attrs)
+            .map(([k, v]) => `${k}="${v}"`)
+            .join(" ")}/>`,
+      )
+      .join("");
+  }
+  return Buffer.from(`const glyphs = ${JSON.stringify(glyphs)};\n${script}`);
+}
+const staticFiles = new Map(
+  Object.entries(assets).map(([url, file]) => {
+    const data = url === "/app.js" ? clientScript(file) : readFileSync(file);
+    const gzip = file.endsWith("woff2") ? null : gzipSync(data, { level: 4 });
+    return [url, { data, gzip }];
+  }),
+);
 function origin(req) {
   const host = req.headers.host;
-  if (["localhost:" + port, "127.0.0.1:" + port].includes(host))
+  if (
+    !process.env.AW_ORIGIN &&
+    ["localhost:" + port, "127.0.0.1:" + port].includes(host)
+  )
     return "http://" + host;
   if (process.env.AW_ORIGIN === "https://" + host) return process.env.AW_ORIGIN;
 }
 const loggedIn = (req) => req.headers.cookie?.split("; ").includes(cookie);
-const server = http.createServer(async (req, res) => {
+async function handle(req, res) {
   res.setHeader("Cache-Control", "no-store");
   try {
     const site = origin(req);
-    check(site);
+    check(site && (!req.headers.origin || req.headers.origin === site));
     res.setHeader(
       "Content-Security-Policy",
       `default-src 'self'; connect-src 'self' ${site.replace(/^http/, "ws")}; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'`,
@@ -539,7 +603,15 @@ const server = http.createServer(async (req, res) => {
           woff2: "font/woff2",
         }[f.split(".").pop()],
       );
-      return res.end(readFileSync(f));
+      const { data, gzip } = staticFiles.get(req.url);
+      if (!f.startsWith("public/"))
+        res.setHeader("Cache-Control", "public, max-age=86400");
+      res.setHeader("Vary", "Accept-Encoding");
+      if (gzip && /\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
+        res.setHeader("Content-Encoding", "gzip");
+        return res.end(gzip);
+      }
+      return res.end(data);
     }
     check(
       req.method === "POST" &&
@@ -554,18 +626,44 @@ const server = http.createServer(async (req, res) => {
     }
     const b = JSON.parse(Buffer.concat(chunks));
     res.setHeader("Content-Type", "application/json");
-    if (b.op === "login" && hash(str(b.password, 512)) === hash(password)) {
+    if (b.op === "login") {
+      const ip = req.socket.remoteAddress;
+      const entry = failures.get(ip) || { count: 0, until: Date.now() + 60000 };
+      if (entry.count >= 8 && entry.until > Date.now()) {
+        res.statusCode = 429;
+        return res.end(
+          JSON.stringify({ error: "Повторите вход через минуту" }),
+        );
+      }
+      if (
+        !timingSafeEqual(scryptSync(str(b.password, 512), salt, 32), digest) ||
+        (username && b.username !== username)
+      ) {
+        failures.set(
+          ip,
+          entry.until > Date.now()
+            ? { ...entry, count: entry.count + 1 }
+            : { count: 1, until: Date.now() + 60000 },
+        );
+        res.statusCode = 401;
+        return res.end(JSON.stringify({ named: Boolean(username) }));
+      }
+      failures.delete(ip);
       res.setHeader(
         "Set-Cookie",
         cookie +
           "; HttpOnly; SameSite=Strict; Path=/" +
           (process.env.AW_ORIGIN ? "; Secure" : ""),
       );
-      return res.end("{}");
+      return res.end(
+        JSON.stringify(
+          b.withState ? { state: await action({ op: "state" }) } : {},
+        ),
+      );
     }
     if (!loggedIn(req)) {
       res.statusCode = 401;
-      return res.end("{}");
+      return res.end(JSON.stringify({ named: Boolean(username) }));
     }
     if (b.op === "logout") {
       cookie = "aw=" + randomUUID();
@@ -579,25 +677,76 @@ const server = http.createServer(async (req, res) => {
       )
     )
       save();
-    res.end(JSON.stringify(value ?? {}));
+    res.end(
+      JSON.stringify(
+        b.withState
+          ? { ...value, state: await action({ op: "state" }) }
+          : (value ?? {}),
+      ),
+    );
   } catch (e) {
     res.statusCode = 400;
     res.end(JSON.stringify({ error: e.message.slice(-1200) }));
   }
+}
+const tlsDir = process.env.AW_TLS_DIR;
+const tlsOptions = () => ({
+  cert: readFileSync(tlsDir + "/fullchain.pem"),
+  key: readFileSync(tlsDir + "/privkey.pem"),
 });
-const disconnect = terminals(server, (req, id) => {
-  if (
-    !loggedIn(req) ||
-    !req.headers.origin ||
-    req.headers.origin !== origin(req) ||
-    resetting.has(id)
-  )
-    return;
-  return projects.find((p) => p.id === id);
-});
-server.listen(port, "127.0.0.1", () =>
+if (tlsDir && (!process.env.AW_ORIGIN || !account))
+  throw Error("Задайте AW_ORIGIN и AW_ACCOUNT_FILE для HTTPS");
+const server = tlsDir
+  ? https.createServer(tlsOptions(), handle)
+  : http.createServer(handle);
+if (tlsDir)
+  setInterval(() => {
+    try {
+      server.setSecureContext(tlsOptions());
+    } catch {
+      console.error("Не удалось обновить TLS-сертификат");
+    }
+  }, 3600000).unref();
+const disconnect = terminals(
+  server,
+  (req, id, agentId) => {
+    if (
+      !loggedIn(req) ||
+      !req.headers.origin ||
+      req.headers.origin !== origin(req) ||
+      resetting.has(id)
+    )
+      return;
+    if (agentId)
+      return agents.find(
+        (a) =>
+          a.id === agentId &&
+          a.type !== "api" &&
+          !projects.some((p) =>
+            p.jobs.some((j) => j.worker === agentId && j.status === "running"),
+          ),
+      );
+    return projects.find((p) => p.id === id);
+  },
+  (a, auth) => {
+    a.auth = auth;
+    a.until = 0;
+    delete a.quota;
+    save();
+    if (a.type === "codex")
+      discover(a, cliRun)
+        .then((models) => {
+          a.models = models;
+          save();
+        })
+        .catch(() => {});
+  },
+);
+server.listen(port, tlsDir ? "0.0.0.0" : "127.0.0.1", () =>
   console.log(
-    "http://127.0.0.1:" + port,
-    process.env.AW_PASSWORD ? "" : "Пароль на этот запуск " + password,
+    process.env.AW_ORIGIN || "http://127.0.0.1:" + port,
+    account || process.env.AW_PASSWORD
+      ? ""
+      : "Пароль на этот запуск " + password,
   ),
 );

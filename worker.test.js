@@ -58,3 +58,9 @@ test("API observes retry-after, then returns a question", async (t) => {
   await assert.rejects(invoke(), { delay: 15 });
   assert.match(await invoke(), /^QUESTION:/);
 });
+test("an unconnected CLI cannot take tasks", () => {
+  const a = { id: "cli", type: "codex", enabled: true, until: 0 };
+  assert.equal(pick([a], {}, new Set()), undefined);
+  a.auth = { tokens: { access_token: "test" } };
+  assert.equal(pick([a], {}, new Set()), a);
+});

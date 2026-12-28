@@ -8,7 +8,8 @@ const esc = (v) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-const icon = (name) => `<i data-lucide="${name}"></i>`;
+const icon = (name) =>
+  `<svg class="lucide lucide-${name}" viewBox="0 0 24 24" aria-hidden="true">${glyphs[name] || ""}</svg>`;
 const button = (op, i, t = "", label = t, id = "") =>
   `<button type="button" data-op="${op}" data-id="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}">${i ? icon(i) : ""}${esc(t)}</button>`;
 const brand =
@@ -26,14 +27,15 @@ const statuses = {
 const consoleButton = (path = ".") =>
   button("terminal", "terminal", "Консоль", "Консоль", path);
 const shells = new Map();
-function openTerminal(path) {
+async function openTerminal(path, project = p, cli = null) {
+  await Promise.all([import("/xterm.js"), import("/fit.js")]);
   path = path.replace(/^\.\//, "");
-  const key = p.id + "/" + path;
+  const key = JSON.stringify([project?.id, path, cli?.id]);
   if (shells.has(key)) return shells.get(key)();
   const panel = document.createElement("dialog");
   panel.className = "shell";
   panel.setAttribute("aria-label", "Консоль проекта");
-  panel.innerHTML = `<header>${icon("terminal")}<b>${esc(p.name)}</b><small>${esc(path === "." ? "/work" : "/work/" + path)}</small><div class="grow"></div>
+  panel.innerHTML = `<header>${icon("terminal")}<b>${esc(cli ? cli.name : project.name)}</b><small>${esc(cli ? "Вход" : path === "." ? "/work" : "/work/" + path)}</small><div class="grow"></div>
     <button title="Прервать команду">Ctrl+C</button><button aria-label="Развернуть или уменьшить" title="Развернуть или уменьшить">${icon("maximize-2")}</button>
     <button title="Свернуть" aria-label="Свернуть">${icon("minus")}</button><button title="Завершить сеанс" aria-label="Завершить сеанс">${icon("x")}</button></header><div class="viewport"></div>`;
   document.body.append(panel);
@@ -57,12 +59,14 @@ function openTerminal(path) {
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
+  if (cli) panel.classList.add("full");
   panel.showModal();
   term.open(viewport);
-  refresh();
   const url = new URL("/terminal", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  url.search = new URLSearchParams({ project: p.id, folder: path });
+  url.search = new URLSearchParams(
+    cli ? { agent: cli.id } : { project: project.id, folder: path },
+  );
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   const send = (data) => {
@@ -98,6 +102,11 @@ function openTerminal(path) {
     panel.remove();
   }
   socket.onclose = (e) => {
+    if (cli && e.code === 1000) {
+      dispose();
+      sync(true).catch(warn);
+      return;
+    }
     if (!panel.open) return dispose();
     term.options.disableStdin = true;
     term.writeln(
@@ -110,7 +119,7 @@ function openTerminal(path) {
     interrupt.textContent = "Повторить";
     interrupt.onclick = () => {
       dispose();
-      openTerminal(path);
+      openTerminal(path, project, cli);
     };
   };
   interrupt.onclick = () => {
@@ -170,7 +179,6 @@ async function renderGit() {
   browser
     .querySelector("[data-op=" + (historyTab ? "history" : "changes") + "]")
     .classList.add("selected");
-  refresh();
   const first = browser.querySelector(".git section>button");
   if (first) await patch(first.dataset.op, first.dataset.id);
 }
@@ -211,6 +219,10 @@ async function explore(path) {
 function paint() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const parts = folder.split("/");
+  const dateFormat = new Intl.DateTimeFormat("ru", {
+    dateStyle: "short",
+    timeStyle: "short",
+  });
   const sorted = files
     .slice()
     .sort(
@@ -243,11 +255,10 @@ function paint() {
            : /\.(ts|tsx|js|json|css|py|html)$/.test(name)
              ? "file-code"
              : "file-text";
-       return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${new Date(modified).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" })}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
+       return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${dateFormat.format(modified)}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
      })
      .join("") || "<p>Папка пуста</p>"
  }</div><footer>${files.length} объектов</footer>`;
-  refresh();
 }
 
 let correction,
@@ -258,11 +269,11 @@ let correction,
   mode = "task",
   files = [],
   current,
-  old = "",
+  syncId = 0,
+  sending = false,
   timer,
   recording,
   preview;
-const refresh = () => lucide.createIcons();
 function warn(e) {
   let el = $("[role=alert]");
   (modal.open ? modal : browser.open ? browser : document.body).append(el);
@@ -271,16 +282,18 @@ function warn(e) {
   clearTimeout(timer);
   timer = setTimeout(() => (el.hidden = true), 5500);
 }
-async function api(op, b = {}) {
+async function api(op, b = {}, withState = false) {
   const r = await fetch("/api", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ project: p?.id, op, ...b }),
+    body: JSON.stringify({ project: p?.id, op, ...b, withState }),
   });
   if (r.status === 401) {
     browser.close();
-    login();
-    throw Error(op === "login" ? "Неверный пароль" : "Войдите в Allworker");
+    login((await r.json()).named);
+    throw Error(
+      op === "login" ? "Неверное имя или пароль" : "Войдите в Allworker",
+    );
   }
   const data = await r.json();
   if (!r.ok) throw Error(data.error);
@@ -290,7 +303,6 @@ function popup(title, body, op = "", submit = "Сохранить") {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   modal.innerHTML = `<form><header><h2>${title}</h2>${button("close", "x", "", "Закрыть")}</header>${body}${op ? `<button class="primary">${submit}</button>` : ""}</form>`;
   modal.showModal();
-  refresh();
   modal.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
     const f = e.currentTarget;
@@ -301,44 +313,57 @@ function popup(title, body, op = "", submit = "Сохранить") {
         f.querySelectorAll("datalist option"),
         (o) => o.value,
       );
-    f.querySelector(".primary").disabled = true;
+    const submit = f.querySelector(".primary");
+    submit.disabled = true;
+    const label = submit.textContent;
+    if (op === "project") submit.textContent = "Создаём проект…";
     try {
-      const result = await api(op, b);
+      const result = await api(op, b, true);
       modal.close();
       if (op === "project") {
         view = "chat";
-        p = result;
+        p = { id: result.id };
         side = "queue";
+        if (innerWidth < 760) document.body.classList.remove("menu");
       }
       if (op === "agent") view = "agents";
-      await sync(true);
+      if (op === "login") state = result.state;
+      applyState(result.state);
     } catch (e) {
       warn(e);
     } finally {
-      f.querySelector(".primary").disabled = false;
+      submit.disabled = false;
+      submit.textContent = label;
     }
   };
 }
 function field(name, title, value = "", type = "text", required = true) {
   return `<label>${title}<input ${required ? "required" : ""} name="${name}" type="${type}" value="${esc(value)}"></label>`;
 }
-function login() {
+function login(named) {
   if (!modal.open || !modal.querySelector("[name=password]"))
     popup(
       brand,
-      field("password", "Пароль сервера", "", "password"),
+      (named ? field("username", "Имя пользователя") : "") +
+        field("password", "Пароль сервера", "", "password"),
       "login",
       "Войти",
     );
 }
 const agent = (id) => state.agents.find((a) => a.id === id);
 const pending = (j) => ["running", "question", "queued"].includes(j.status);
-const time = (t) =>
-  new Date(t).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" });
+const timeFormat = new Intl.DateTimeFormat("ru", {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+const time = (t) => timeFormat.format(t);
 async function sync(force = false) {
-  const next = await api("state"),
-    raw = JSON.stringify(next);
-  if (!force && old === raw) {
+  const id = ++syncId;
+  const next = await api("state", {
+    revision: force ? undefined : state.revision,
+  });
+  if (id !== syncId) return;
+  if (!next.projects) {
     if (
       view !== "agents" ||
       !state.agents.some((a) =>
@@ -349,8 +374,15 @@ async function sync(force = false) {
     )
       return;
   }
-  old = raw;
-  state = next;
+  if (next.projects) state = next;
+  render(force);
+}
+function applyState(next) {
+  syncId++;
+  if (!state.revision || next.revision >= state.revision) state = next;
+  render();
+}
+function render(force = true) {
   const prev = p?.id;
   p = state.projects.find((x) => x.id === prev) || state.projects[0];
   if (!p && view === "chat") view = "projects";
@@ -371,10 +403,9 @@ async function sync(force = false) {
  ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
  <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
  ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
- <footer>${icon("hard-drive")}<span>Личный сервер<small>Allworker</small></span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
+ <footer>${icon("hard-drive")}<span>Личный сервер</span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
-  refresh();
   if ($("#draft")) {
     $("#draft").value = text || "";
     if (
@@ -391,8 +422,7 @@ async function sync(force = false) {
 }
 function limits(a) {
   const q = a.quota;
-  if (!q?.windows.length)
-    return "<small>Провайдер пока не передал квоту</small>";
+  if (!q?.windows.length) return "";
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
@@ -410,8 +440,7 @@ function limits(a) {
       minute: "2-digit",
       second: "2-digit",
     });
-  const source =
-    q.model || state.projects.find((x) => x.id === q.project)?.name || a.type;
+  const source = q.model || a.name;
   return `<div class="limits">${q.windows
     .map((w) => {
       const duration =
@@ -465,10 +494,9 @@ function configure(a) {
     `<input type="hidden" name="agent" value="${a.id}">
  <label>Модель по умолчанию<input name="model" list="models" value="${esc(a.model)}" ${a.type === "api" ? "required" : ""} placeholder="Выберите или введите ID"></label>
  <datalist id="models">${modelList(a)}</datalist>
- ${a.type === "codex" ? `<label>Профиль проекта<select name="project">${state.projects.map((x) => `<option value="${x.id}" ${x.id === p?.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>` : ""}
- ${a.type !== "claude" ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
+ ${a.type !== "claude" && a.connected !== false ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
  <div id="catalog"></div><div id="quota">${limits(a)}</div>
- ${a.type === "api" ? field("key", a.hasKey ? "Заменить ключ API · пустое поле сохранит текущий" : "Ключ API", "", "password", false) : ""}`,
+ ${a.type === "api" ? field("key", a.hasKey ? "Новый ключ API" : "Ключ API", "", "password", false) : ""}`,
     "configure",
   );
 }
@@ -476,13 +504,13 @@ function configure(a) {
 function listing() {
   const agents = view === "agents",
     list = agents ? state.agents : state.projects;
-  return `<article>${!list.length ? `<h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2><p>${agents ? "Добавьте API или CLI. Вход в CLI выполняется отдельно в каждом контейнере." : "Для каждого проекта сервер создаст контейнер с отдельной рабочей папкой."}</p>` : ""}${list
+  return `<article>${!list.length ? `<h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2>` : ""}${list
     .map((a) => {
       const job = state.projects.find((x) =>
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
       return agents
-        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${!a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : "Загрузка " + (job ? 1 : 0) + " из 1"}</small></div>${a.type === "api" ? "" : button("access", "terminal", "", "Вход в CLI", a.id)}${button("configure", "settings-2", "", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
+        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
         : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
     })
     .join("")}</article>`;
@@ -491,12 +519,12 @@ function chat() {
   main.dataset.mode = mode;
   main.dataset.side = side;
   const list = p.jobs.filter(pending);
-  return `<div class="workspace"><div class="thread"><div class="feed"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2><p>Опишите задачу или загрузите файлы проекта.</p>${state.agents.length ? "" : button("add", "plus", "Добавить агента")}`}</article></div>
+  return `<div class="workspace"><div class="thread"><div class="feed"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2>${state.agents.some((a) => a.connected !== false) ? "" : button("agents", "bot", "Агенты")}`}</article></div>
  <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}</div>
  ${mode === "correct" ? `<div class="ref">${icon("corner-up-left")}<span>${esc(current.text)}</span></div>` : mode === "expired" ? "<small>Задача завершилась. Выберите режим заново.</small>" : ""}
  <div class="input"><textarea id="draft" rows="2" placeholder="${mode === "task" ? "Опишите задачу…" : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
  <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents
-   .filter((a) => a.id !== p.reviewer)
+   .filter((a) => a.id !== p.reviewer && a.connected !== false && a.enabled)
    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
    .join(
      "",
@@ -530,7 +558,7 @@ function message(j) {
    .filter((x) => x.startsWith("Корректировка"))
    .map((x) => '<div class="user">' + esc(x) + "</div>")
    .join("")}
- <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
+ <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
  ${j.usedModel || j.reviewer ? `<small class="meta">${esc(j.usedModel || j.model)}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${j.events.length ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>` : ""}
@@ -556,6 +584,7 @@ async function upload(file) {
 }
 async function click(op, id) {
   const draft = $("#draft");
+  let result;
   if (
     recording &&
     ["projects", "agents", "open", "new", "add", "lock", "send"].includes(op)
@@ -627,22 +656,38 @@ async function click(op, id) {
     case "correct":
       mode = op;
       correction = current;
-      await sync(true);
+      render();
       $("#draft").focus();
       return;
-    case "send":
-      if (!draft.value.trim()) return;
+    case "send": {
+      if (sending || !draft.value.trim()) return;
       if (mode === "expired") throw Error("Выберите режим отправки");
-      await api(mode, {
-        text: draft.value,
-        agent: $("#target").value,
-        model: $("#model").value,
-        job: correction?.id,
-      });
-      draft.value = "";
-      mode = "task";
+      const text = draft.value;
+      const project = p.id;
+      sending = true;
+      syncId++;
+      try {
+        result = await api(
+          mode,
+          {
+            text,
+            agent: $("#target").value,
+            model: $("#model").value,
+            job: correction?.id,
+          },
+          true,
+        );
+        if (p?.id === project && $("#draft")?.value === text) {
+          $("#draft").value = "";
+          mode = "task";
+        }
+      } finally {
+        sending = false;
+      }
       break;
+    }
     case "new":
+      if (modal.open) modal.close();
       return popup(
         "Новый проект",
         field("name", "Название проекта"),
@@ -656,7 +701,6 @@ async function click(op, id) {
       const data = id
         ? await api("catalog", {
             agent: id,
-            project: form.elements.project?.value || p?.id,
           })
         : await api("previewModels", Object.fromEntries(new FormData(form)));
       if (!form.isConnected) return;
@@ -684,13 +728,13 @@ async function click(op, id) {
             "text",
             false,
           ) +
-          `<label>Независимое ревью новых задач<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled ? "" : "disabled"}>${esc(a.name)} · ${esc(a.model || a.type)}</option>`).join("")}</select></label><p class="hint">Рецензент получает задание, ответ и изменённые файлы. Нужен второй агент. Ревью может расходовать платную квоту.</p><small>Контейнер · ${p.box}</small>`,
+          `<label>Рецензент<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled && a.connected !== false ? "" : "disabled"}>${esc(a.name)} · ${esc(a.model || a.type)}</option>`).join("")}</select></label><p class="hint">Рецензент увидит изменённые файлы и расходует квоту.</p>`,
         "settings",
       );
     case "github":
       return popup(
         "GitHub",
-        `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Используйте токен только для нужного репозитория. Все агенты проекта смогут прочитать его внутри контейнера.</p>` +
+        `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен всем агентам проекта.</p>` +
           field("key", "Токен GitHub", "", "password"),
         "github",
         "Подключить",
@@ -710,8 +754,7 @@ async function click(op, id) {
           ) +
           field("key", "Ключ API", "", "password", false) +
           button("catalog", "refresh-cw", "Загрузить модели") +
-          '</div><div id="catalog"></div>' +
-          "<small>После добавления откройте настройки агента для загрузки моделей. Для CLI сначала выполните вход через значок терминала.</small>",
+          '</div><div id="catalog"></div>',
         "agent",
         "Добавить",
       );
@@ -727,22 +770,13 @@ async function click(op, id) {
       };
       return;
     case "access":
-      return popup(
-        "Вход в CLI",
-        "<p>На сервере выполните команду для каждого нужного проекта. Авторизация будет доступна всем процессам проекта.</p>" +
-          state.projects
-            .map(
-              (x) =>
-                `<b>${esc(x.name)}</b><pre>docker exec -it -e HOME=/home/node/${id} ${x.box} sh -c 'mkdir -p "$HOME" &amp;&amp; ${agent(id).type === "codex" ? "codex login --device-auth" : "claude auth login"}'</pre>`,
-            )
-            .join(""),
-      );
+      return openTerminal(".", null, agent(id));
     case "toggle":
-      await api(op, { agent: id });
+      result = await api(op, { agent: id }, true);
       break;
     case "retry":
     case "cancel":
-      await api(op, { job: id });
+      result = await api(op, { job: id }, true);
       break;
     case "upload":
       $("#file").click();
@@ -802,7 +836,8 @@ async function click(op, id) {
     }
   }
   if (innerWidth < 760) document.body.classList.remove("menu");
-  await sync(true);
+  if (result?.state) applyState(result.state);
+  else render();
 }
 document.onclick = (e) => {
   const b = e.target.closest("[data-op]");
@@ -842,7 +877,8 @@ modal.oncancel = (e) => {
 };
 async function poll() {
   try {
-    if (!modal.open && !browser.open) await sync();
+    if (!document.hidden && !modal.open && !browser.open && !sending)
+      await sync();
   } catch (e) {
     if (!modal.open) warn(e);
   } finally {
