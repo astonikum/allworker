@@ -493,7 +493,8 @@ function render(force = true) {
 }
 function limits(a) {
   const q = a.quota;
-  if (!q?.windows.length) return "";
+  if (!q?.windows.length)
+    return a.quotaError ? "<small>Квота недоступна</small>" : "";
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
@@ -543,7 +544,9 @@ function limits(a) {
               }[w.status] || "Нет данных";
       return `<div><span>${esc(title)}</span><b>${esc(amount)}</b>${Number.isFinite(percent) ? `<progress max="100" value="${Math.max(0, Math.min(100, percent))}" aria-label="${w.remaining != null ? "Осталось" : "Использовано"}"></progress>` : ""}<small>${w.reset ? (w.reset < Date.now() ? "Окно завершилось · " : "Сброс · ") + date(w.reset) : "Время сброса неизвестно"}</small></div>`;
     })
-    .join("")}</div><small>${esc(source)} · замер ${date(q.at)}</small>`;
+    .join(
+      "",
+    )}</div><small>${esc(source)} · ${a.quotaError ? "нет связи, последний замер" : "замер"} ${date(q.at)}</small>`;
 }
 function modelList(a) {
   return [...new Set([a.model, ...(a.models || [])].filter(Boolean))]

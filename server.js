@@ -1,5 +1,5 @@
 import { github, connectGithub } from "./github.js";
-import { scrub } from "./activity.js";
+import { scrub, clipBody } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover, effortsFor, checkEffort } from "./providers.js";
 import { terminals, prepareLogin } from "./terminal.js";
@@ -111,16 +111,42 @@ for (const p of projects)
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
     }
 save();
+const refreshing = new Map();
 function refreshCodex(a) {
-  discover(a, cliRun)
+  if (refreshing.has(a)) return refreshing.get(a);
+  const { auth, until } = a;
+  const snapshot = { ...a };
+  const request = discover(snapshot, cliRun)
     .then((models) => {
-      a.models = models;
-      save();
+      if (a.auth !== auth) return;
+      if (a.until !== until) snapshot.until = Math.max(a.until, snapshot.until);
+      a.auth = snapshot.auth;
+      a.quota = snapshot.quota;
+      a.quotaError = snapshot.quotaError;
+      a.until = snapshot.until;
+      if (models.length) {
+        a.models = models;
+        a.defaultModel = snapshot.defaultModel;
+        a.efforts = snapshot.efforts;
+      }
     })
-    .catch(() => {});
+    .catch(() => {
+      if (a.auth === auth) a.quotaError = true;
+    })
+    .finally(() => {
+      refreshing.delete(a);
+      save();
+    });
+  refreshing.set(a, request);
+  return request;
 }
-for (const a of agents)
-  if (a.type === "codex" && ready(a) && !a.efforts) refreshCodex(a);
+async function pollQuotas() {
+  for (const a of agents) {
+    if (a.type === "codex" && ready(a)) await refreshCodex(a);
+  }
+  setTimeout(pollQuotas, 120000).unref();
+}
+void pollQuotas();
 async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
@@ -142,20 +168,18 @@ async function work(p, j, a) {
     (n, row) => n + row.title.length + (row.body?.length || 0),
     0,
   );
-  let checkpoint;
+  let checkpoint,
+    lastQuota = a.quota;
   const log = (title, body = "", kind = "step") => {
-    if (ctrl.signal.aborted || size > 2000000) return;
+    if (ctrl.signal.aborted) return;
+    if (lastQuota !== a.quota) {
+      lastQuota = a.quota;
+      revision++;
+    }
     title = scrub(title, a, p).slice(0, 512);
-    body = scrub(body, a, p);
-    if (body.length > 64000)
-      body =
-        body.slice(0, 32000) +
-        "\n… часть вывода пропущена …\n" +
-        body.slice(-32000);
+    body = clipBody(scrub(body, a, p), size);
     activity.push({ at: stamp(), kind, title, body });
     size += title.length + body.length;
-    if (size > 2000000)
-      activity.push({ at: stamp(), title: "Достигнут лимит журнала" });
     // Stream from memory, checkpoint bursts together without invalidating the entire UI.
     checkpoint ??= setTimeout(() => {
       checkpoint = undefined;
@@ -464,6 +488,17 @@ async function action(b) {
   }
   if (b.op === "catalog") {
     check(a && ready(a), "Сначала подключите агента");
+    if (a.type === "codex") {
+      await refreshCodex(a);
+      if (a.quotaError) throw Error("Не удалось обновить квоту Codex");
+      return {
+        models: a.models || [],
+        quota: a.quota,
+        defaultModel: a.defaultModel,
+        efforts: effortsFor(a),
+        quotaError: false,
+      };
+    }
     const values = await discover(a, cliRun);
     a.models = [
       ...new Set(
@@ -873,7 +908,11 @@ const disconnect = terminals(
     a.until = 0;
     delete a.quota;
     save();
-    if (a.type === "codex") refreshCodex(a);
+    if (a.type === "codex") {
+      const previous = refreshing.get(a);
+      if (previous) previous.then(() => refreshCodex(a));
+      else refreshCodex(a);
+    }
   },
 );
 server.listen(port, tlsDir ? "0.0.0.0" : "127.0.0.1", () =>

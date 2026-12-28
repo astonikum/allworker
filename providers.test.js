@@ -5,6 +5,7 @@ import {
   codexData,
   claudeData,
   checkEffort,
+  discover,
 } from "./providers.js";
 import { pick } from "./worker.js";
 
@@ -91,4 +92,32 @@ test("reviewer cannot write, self-approve or be replaced when busy", () => {
   assert.equal(pick(agents, job, new Set(["a"])), undefined);
   job.author = "a";
   assert.equal(pick(agents, job, new Set()), undefined);
+});
+
+test("Codex keeps the last measurement on RPC failure and clears only a measured quota pause", async () => {
+  const agent = { type: "codex", until: 0 };
+  const resetsAt = Math.ceil(Date.now() / 1000) + 3600;
+  const refresh = (usedPercent) =>
+    discover(agent, async () =>
+      JSON.stringify({
+        limits: {
+          rateLimits: {
+            primary: { usedPercent, resetsAt, windowDurationMins: 300 },
+          },
+        },
+        models: [{ model: "demo", isDefault: true }],
+      }),
+    );
+  await refresh(100);
+  const old = agent.quota;
+  assert.equal(agent.until, resetsAt * 1000);
+  await refresh(undefined);
+  assert.equal(agent.quota, old);
+  assert.equal(agent.quotaError, true);
+  await refresh(5);
+  assert.equal(agent.quotaError, false);
+  assert.equal(agent.until, 0);
+  agent.until = Date.now() + 15000;
+  await refresh(7);
+  assert.ok(agent.until > Date.now());
 });

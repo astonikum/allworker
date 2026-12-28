@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cliEvents, scrub } from "./activity.js";
+import { cliEvents, scrub, clipBody } from "./activity.js";
 
 test("Codex exposes progress before completion and keeps the final answer separate", () => {
   const events = [];
@@ -75,4 +75,13 @@ test("structured Codex replies keep protocol status out of the visible answer", 
     assert.equal(stream.result(), status + ": /work");
     assert.deepEqual(rows, [["Сообщение", "Progress", "message"]]);
   }
+});
+
+test("long runs keep recent diagnostics after crossing two million characters", () => {
+  assert.equal(clipBody("error 101", 2100000), "error 101");
+  const text = "start" + "x".repeat(9000) + "end";
+  assert.equal(clipBody(text, 0), text);
+  const clipped = clipBody(text, 2100000);
+  assert.match(clipped, /^start.*пропущена.*end$/s);
+  assert.ok(clipped.length < 1100);
 });

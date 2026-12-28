@@ -188,3 +188,11 @@ export function cliEvents(type, log, structured = false) {
     },
   };
 }
+
+export function clipBody(body, size) {
+  const half = size < 2000000 ? 32000 : 512;
+  if (body.length <= half * 2) return body;
+  return (
+    body.slice(0, half) + "\n… часть вывода пропущена …\n" + body.slice(-half)
+  );
+}

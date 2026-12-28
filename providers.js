@@ -164,6 +164,11 @@ export async function discover(a, cliRun) {
     );
     a.efforts = efforts;
     a.defaultModel = defaultModel;
+    a.quotaError = !windows.length;
+    if (!windows.length) return models;
+    const wasQuotaPause = a.quota?.windows.some(
+      (w) => w.used >= 100 && w.reset === a.until,
+    );
     a.quota = { at: Date.now(), windows };
     const reset = Math.max(
       0,
@@ -177,6 +182,11 @@ export async function discover(a, cliRun) {
         .map((w) => w.reset),
     );
     if (reset > Date.now()) a.until = reset;
+    else if (
+      wasQuotaPause &&
+      windows.some((w) => w.unit === "codex" && w.used < 100)
+    )
+      a.until = 0;
     return models;
   }
   const url = new URL(a.url);
