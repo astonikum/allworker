@@ -1,3 +1,4 @@
+import { github, connectGithub } from "./github.js";
 import { scrub } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover } from "./providers.js";
@@ -72,29 +73,6 @@ for (const p of projects)
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
     }
 save();
-async function github(p, key) {
-  const env = ["env", "GH_CONFIG_DIR=/dev/shm/aw-gh"];
-  try {
-    await run(
-      p,
-      [
-        ...env,
-        "gh",
-        "auth",
-        "login",
-        "--hostname",
-        "github.com",
-        "--with-token",
-      ],
-      key,
-    );
-    await run(p, [...env, "gh", "auth", "setup-git"]);
-  } catch {
-    throw Error(
-      "Не удалось подключить GitHub. Проверьте токен и доступность контейнера.",
-    );
-  }
-}
 async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
@@ -171,11 +149,11 @@ async function work(p, j, a) {
       j.baseline = before;
       save();
     }
-    if (p.githubKey) {
+    if (p.githubKey || p.githubEnv) {
       try {
         await run(p, ["test", "-s", "/dev/shm/aw-gh/hosts.yml"]);
       } catch {
-        await github(p, p.githubKey);
+        await github(p);
       }
       if (ctrl.signal.aborted) return;
     }
@@ -296,7 +274,7 @@ async function reset(p, j) {
   save();
   try {
     await docker(["restart", p.box]);
-    if (p.githubKey) await github(p, p.githubKey);
+    if (p.githubKey || p.githubEnv) await github(p);
   } catch (e) {
     j.status = "failed";
     j.answer = e.message;
@@ -323,10 +301,11 @@ async function action(b) {
       ? { revision, tail }
       : {
           revision,
+          githubEnvAvailable: Boolean(process.env.GITHUB_TOKEN?.trim()),
           tail,
           projects: projects.map(({ githubKey, jobs, ...p }) => ({
             ...p,
-            legacyGithub: Boolean(p.github && !githubKey),
+            legacyGithub: Boolean(p.github && !githubKey && !p.githubEnv),
             jobs: jobs.map(
               ({
                 candidate,
@@ -528,11 +507,17 @@ async function action(b) {
     return b.op === "files" ? JSON.parse(result) : result;
   }
   if (b.op === "github") {
-    const key = str(b.key, 1024);
-    await github(p, key);
-    p.githubKey = key;
-    p.github = true;
-    return;
+    check(
+      !active.has(p.id) && !resetting.has(p.id),
+      "Дождитесь завершения задачи",
+    );
+    resetting.add(p.id);
+    try {
+      await connectGithub(p, b);
+      return;
+    } finally {
+      resetting.delete(p.id);
+    }
   }
   const j = p.jobs.find((x) => x.id === b.job);
   check(j);

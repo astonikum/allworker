@@ -424,7 +424,7 @@ dialog header {
   min-height: 40px;
   margin-bottom: 16px;
 }
-dialog label {
+dialog label:not([hidden]) {
   display: grid;
   gap: 6px;
   margin-bottom: 16px;

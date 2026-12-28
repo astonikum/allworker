@@ -42,7 +42,7 @@ export function terminals(server, authorize, connected) {
           : [
               "exec",
               "-i",
-              ...(project.githubKey
+              ...(project.githubKey || project.githubEnv
                 ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"]
                 : []),
               project.box,

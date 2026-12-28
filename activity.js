@@ -9,6 +9,7 @@ export function scrub(value, a, p) {
   for (const secret of [
     a.key,
     p?.githubKey,
+    process.env.GITHUB_TOKEN?.trim(),
     a.auth?.OPENAI_API_KEY,
     tokens.access_token,
     tokens.id_token,

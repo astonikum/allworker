@@ -18,6 +18,7 @@ test(
       env: {
         ...process.env,
         AW_USER: "test-owner",
+        GITHUB_TOKEN: "synthetic-panel-value",
         PORT: "4399",
         AW_DATA: dir,
         AW_PASSWORD: "test",
@@ -50,6 +51,8 @@ test(
     project = created.id;
     assert.equal(created.state.projects[0].id, project);
     assert.ok(created.state.revision > revision);
+    assert.equal(created.state.githubEnvAvailable, true);
+    assert.ok(!JSON.stringify(created.state).includes("synthetic-panel-value"));
     const box = "aw-" + project;
     t.after(async () => {
       await docker(["rm", "-f", box]);
@@ -295,6 +298,32 @@ test(
         (line) => lines.push(line),
       );
       assert.deepEqual(lines, ["a\n", "b\n", "test"]);
+      if (i === 0) {
+        const { connectGithub } = await import("./github.js");
+        const before = process.env.GITHUB_TOKEN;
+        t.after(() => {
+          if (before === undefined) delete process.env.GITHUB_TOKEN;
+          else process.env.GITHUB_TOKEN = before;
+        });
+        process.env.GITHUB_TOKEN = "fixture-only";
+        t.mock.method(globalThis, "fetch", async () =>
+          Response.json({ login: "test-user" }),
+        );
+        await connectGithub(p, { source: "env" });
+        assert.equal(p.githubLogin, "test-user");
+        assert.ok(!JSON.stringify(p).includes("fixture-only"));
+        await docker([
+          "exec",
+          p.box,
+          "sh",
+          "-ec",
+          `
+          test "$(stat -c %a /dev/shm/aw-gh/hosts.yml)" = 600
+          test "$(gh auth token --hostname github.com)" = fixture-only
+          printf 'url=https://github.com/test/repo.git\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill | grep -q '^password=fixture-only$'
+        `,
+        ]);
+      }
       assert.match(home, /^\/dev\/shm\//);
       await docker(["exec", p.box, "test", "!", "-e", home]);
     }

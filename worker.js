@@ -42,7 +42,9 @@ export const run = (p, args, input, signal, onData) =>
     [
       "exec",
       "-i",
-      ...(p.githubKey ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"] : []),
+      ...(p.githubKey || p.githubEnv
+        ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"]
+        : []),
       p.box,
       ...args,
     ],
@@ -305,7 +307,9 @@ export async function execute(a, p, j, signal, log = () => {}, reviewPrompt) {
           "env",
 
           "GH_CONFIG_DIR=" +
-            (p.githubKey ? "/dev/shm/aw-gh" : "/home/node/.config/gh"),
+            (p.githubKey || p.githubEnv
+              ? "/dev/shm/aw-gh"
+              : "/home/node/.config/gh"),
           "GIT_CONFIG_GLOBAL=/home/node/.gitconfig",
           "timeout",
           "600",

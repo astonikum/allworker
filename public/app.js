@@ -158,7 +158,11 @@ async function openGit(path) {
       return popup(
         "Git",
         "<p>В проекте ещё нет репозиториев. Попросите агента выполнить git init или клонировать репозиторий в /work.</p>" +
-          button("github", "key-round", "Подключить GitHub"),
+          button(
+            "github",
+            "key-round",
+            p.githubLogin ? "@" + p.githubLogin : "Подключить GitHub",
+          ),
       );
     path = repos[0];
   }
@@ -171,7 +175,7 @@ async function openGit(path) {
 async function renderGit() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const { history, branch, changes } = gitData;
-  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", "GitHub")}</header>
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", p.githubLogin ? "@" + p.githubLogin : "GitHub", "GitHub")}</header>
  <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${icon("git-branch")}${esc(branch)}</div>
  <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения " + changes.length)}${button("history", "history", "История")}</div>
  ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<small>${sha.slice(0, 7)} · ${esc(author)} · ${esc(date)}</small></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code>${esc(f.name)}</button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
@@ -345,6 +349,7 @@ function popup(title, body, op = "", submit = "Сохранить") {
     const submit = f.querySelector(".primary");
     submit.disabled = true;
     const label = submit.textContent;
+    if (op === "github") submit.textContent = "Проверяем GitHub…";
     if (op === "project") submit.textContent = "Создаём проект…";
     try {
       const result = await api(op, b, true);
@@ -358,6 +363,13 @@ function popup(title, body, op = "", submit = "Сохранить") {
       if (op === "agent") view = "agents";
       if (op === "login") state = result.state;
       applyState(result.state);
+      if (op === "github") {
+        f.reset();
+        if (browser.open)
+          browser.querySelector('[data-op="github"]').lastChild.textContent =
+            "@" + p.githubLogin;
+        warn({ message: "GitHub подключён · @" + p.githubLogin });
+      }
     } catch (e) {
       warn(e);
     } finally {
@@ -909,14 +921,28 @@ async function click(op, id) {
           `<label>Рецензент<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled && a.connected !== false ? "" : "disabled"}>${esc(a.name)} · ${esc(a.model || a.type)}</option>`).join("")}</select></label><p class="hint">Рецензент увидит изменённые файлы и расходует квоту.</p>`,
         "settings",
       );
-    case "github":
-      return popup(
-        "GitHub",
+    case "github": {
+      popup(
+        p.githubLogin ? "GitHub · @" + esc(p.githubLogin) : "GitHub",
         `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен всем агентам проекта.</p>` +
+          (state.githubEnvAvailable
+            ? '<label>Источник<select name="source"><option value="env">GITHUB_TOKEN сервера</option><option value="manual">Ввести вручную</option></select></label>'
+            : "") +
           field("key", "Токен GitHub", "", "password"),
         "github",
-        "Подключить",
+        p.github ? "Заменить" : "Подключить",
       );
+      const { source, key } = modal.querySelector("form").elements;
+      key.autocomplete = "off";
+      if (source) {
+        source.onchange = () => {
+          key.disabled = source.value === "env";
+          key.parentElement.hidden = key.disabled;
+        };
+        source.onchange();
+      }
+      return;
+    }
     case "add":
       popup(
         "Добавить агента",
