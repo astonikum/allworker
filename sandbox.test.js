@@ -196,8 +196,25 @@ test(
     assert.ok(s.agents[0].until > Date.now());
     const [first, second] = s.projects[0].jobs;
     assert.equal(second.status, "queued");
+    const { tail } = await api("state", {
+      revision: s.revision,
+      watch: first.id,
+    });
+    assert.ok(tail.rows.some((r) => r.title.includes("available")));
+    assert.equal(first.activity, undefined);
     await api("correct", { job: first.id, text: "CORRECTED" });
     await until((s) => s.projects[0].jobs.every((j) => j.status === "done"));
+    const history = await api("activity", {
+      watch: first.id,
+      from: tail.rows.length,
+    });
+    assert.equal(history.tail.from, tail.rows.length);
+    assert.ok(
+      history.tail.rows.some(
+        (r) => r.kind === "command" && r.body.includes("cp input.txt"),
+      ),
+    );
+    assert.ok(history.tail.rows.some((r) => r.title === "Проверка пройдена"));
     assert.equal((await api("file", { name: "./output.txt" })).trim(), data);
     const base = "http://127.0.0.1:" + mock.address().port;
     await api("agent", {
@@ -268,6 +285,16 @@ test(
           `test ! -e local-file; touch local-file; test "$(jq -r .tokens.access_token "$HOME/.codex/auth.json")" = sample; echo "$HOME"`,
         ])
       ).trim();
+      const lines = [];
+      await cliRun(
+        cli,
+        p,
+        ["sh", "-ec", "printf 'a\\nb\\n'; cat"],
+        "test",
+        undefined,
+        (line) => lines.push(line),
+      );
+      assert.deepEqual(lines, ["a\n", "b\n", "test"]);
       assert.match(home, /^\/dev\/shm\//);
       await docker(["exec", p.box, "test", "!", "-e", home]);
     }

@@ -972,7 +972,7 @@ dialog [role="alert"] {
     flex-wrap: wrap;
   }
   #model {
-    max-width: 100px;
+    max-width: min(154px, 40vw);
   }
   .picker select {
     max-width: 88px;
@@ -981,7 +981,7 @@ dialog [role="alert"] {
 @media (max-width: 600px) {
   .connection .line {
     display: grid;
-    grid-template-columns: 32px minmax(0, 1fr) repeat(3, 36px);
+    grid-template-columns: 32px minmax(0, 1fr) 36px auto 36px;
     row-gap: 0;
   }
   .connection .line .bot {
@@ -1026,6 +1026,96 @@ dialog [role="alert"] {
 }
 @media (max-width: 600px) {
   .connection .line:has([title="Войти"]) {
-    grid-template-columns: 32px minmax(0, 1fr) 64px 36px 36px;
+    grid-template-columns: 32px minmax(0, 1fr) 64px auto 36px;
   }
+}
+.connection [data-op="configure"] {
+  font-size: 13px;
+  color: var(--blue);
+  gap: 5px;
+}
+.activity {
+  white-space: normal;
+}
+.activity summary {
+  font-weight: 500;
+  width: fit-content;
+}
+.activity ol {
+  margin: 12px 0 0;
+  padding: 0;
+}
+.activity li {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 10px;
+  padding: 0 0 14px;
+}
+.activity li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 24px;
+  bottom: 1px;
+  width: 1px;
+  background: var(--line);
+}
+.activity li svg {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+}
+.activity li.step svg {
+  width: 9px;
+  margin-left: 4px;
+}
+.activity .command svg,
+.activity .file svg {
+  color: var(--blue);
+}
+.activity .output svg {
+  color: #14785a;
+}
+.activity .error {
+  color: #b64133;
+}
+.event-title {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.event-title time {
+  font-size: 11px;
+  color: var(--muted);
+}
+.activity pre,
+.answer pre {
+  font:
+    12px/1.6 Menlo,
+    Consolas,
+    monospace;
+  color: var(--ink);
+  padding: 9px 12px;
+  border-radius: 9px;
+  margin: 5px 0 0;
+  max-height: 20rem;
+  overflow: auto;
+  background: var(--bg);
+}
+.activity .comment {
+  white-space: pre-wrap;
+  font:
+    14px/1.6 Onest,
+    sans-serif;
+  background: none;
+  padding: 0;
+}
+
+.activity [data-op="file"] {
+  margin-top: 4px;
+  max-width: 100%;
+  color: var(--blue);
+  background: var(--tint);
 }

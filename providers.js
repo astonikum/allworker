@@ -73,6 +73,7 @@ export function codexData(data) {
   }
   return {
     windows,
+    defaultModel: data.models.find((m) => m.isDefault && !m.hidden)?.model,
     models: data.models.filter((m) => !m.hidden).map((m) => m.model || m.id),
   };
 }
@@ -119,7 +120,8 @@ export async function discover(a, cliRun) {
       "-c",
       script,
     ]);
-    const { windows, models } = codexData(JSON.parse(raw));
+    const { windows, models, defaultModel } = codexData(JSON.parse(raw));
+    a.defaultModel = defaultModel;
     a.quota = { at: Date.now(), windows };
     const reset = Math.max(
       0,

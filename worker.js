@@ -1,13 +1,23 @@
+import { cliEvents, scrub, usage } from "./activity.js";
 import { headers, readHeaders, claudeData } from "./providers.js";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-export function docker(args, input = "", signal) {
+export function docker(args, input = "", signal, onData) {
   return new Promise((resolve, reject) => {
     const proc = spawn("docker", args, { signal, timeout: 650000 });
     let out = "",
       err = "";
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (x) => {
+      if (onData) {
+        try {
+          onData(x);
+        } catch {
+          proc.kill();
+          reject(Error("Ошибка потока CLI"));
+        }
+        return;
+      }
       out += x;
       if (out.length > 30000000) proc.kill();
     });
@@ -27,7 +37,7 @@ export function docker(args, input = "", signal) {
     proc.stdin.end(input);
   });
 }
-export const run = (p, args, input, signal) =>
+export const run = (p, args, input, signal, onData) =>
   docker(
     [
       "exec",
@@ -38,6 +48,7 @@ export const run = (p, args, input, signal) =>
     ],
     input,
     signal,
+    onData,
   );
 const profile = readFileSync("profile.py", "utf8");
 export const isolated = [
@@ -60,20 +71,35 @@ export const isolated = [
   "allworker:local",
 ];
 export const ready = (a) => !a.type || a.type === "api" || Boolean(a.auth);
-export async function cliRun(a, p, args, input = "", signal) {
+export async function cliRun(a, p, args, input = "", signal, onLine) {
   if (!a.auth) throw Error("Войдите в разделе «Агенты»");
   const cmd = ["python3", "-c", profile];
   const initial = a.auth;
   const payload = JSON.stringify({ type: a.type, auth: initial, args, input });
-  let raw;
+  let stdout = "",
+    pending = "",
+    result;
+  function frames(chunk) {
+    const lines = (pending + chunk).split("\n");
+    pending = lines.pop();
+    if (pending.length > 30000000) throw Error();
+    for (const line of lines) {
+      const packet = JSON.parse(line);
+      if (packet[0] === "exit") result = packet;
+      if (packet[0] !== "line") continue;
+      onLine?.(packet[1]);
+      if (!onLine || a.type === "claude") stdout += packet[1];
+      if (stdout.length > 30000000) throw Error();
+    }
+  }
   try {
-    raw = p
-      ? await run(p, cmd, payload, signal)
-      : await docker([...isolated, ...cmd], payload, signal);
+    if (p) await run(p, cmd, payload, signal, frames);
+    else await docker([...isolated, ...cmd], payload, signal, frames);
+    if (!result) throw Error();
   } catch {
     throw Error("CLI недоступен. Проверьте контейнер.");
   }
-  const [auth, code, stdout, stderr] = JSON.parse(raw);
+  const [, auth, code, stderr] = result;
   if (
     auth &&
     a.auth === initial &&
@@ -81,7 +107,10 @@ export async function cliRun(a, p, args, input = "", signal) {
   )
     a.auth = auth;
   if (code !== 0)
-    throw Object.assign(new Error(stderr || "Ошибка CLI"), { output: stdout });
+    throw Object.assign(
+      new Error(scrub(stderr, a, p) || "Ошибка CLI · код " + code),
+      { output: stdout },
+    );
   return stdout;
 }
 export async function provision(p) {
@@ -191,24 +220,29 @@ async function api(a, p, prompt, signal, log, model, reviewing) {
       throw Object.assign(new Error("API HTTP " + response.status), {
         delay,
       });
-    const msg = (await response.json()).choices[0].message;
+    const reply = await response.json();
+    usage(log, reply.usage);
+    const msg = reply.choices[0].message;
     if (!msg.tool_calls?.length) return msg.content;
     if (reviewing) throw Error("Инструменты рецензента отключены");
+    if (msg.content) log("Сообщение", msg.content, "message");
     messages.push(msg);
     for (const call of msg.tool_calls) {
       const { command } = JSON.parse(call.function.arguments);
-      log("Shell · " + command.split(/\s/)[0].slice(0, 30));
+      log("Команда", command, "command");
       let content;
       try {
         content = await run(
           p,
-          ["timeout", "90", "bash", "-lc", command],
+          ["timeout", "90", "bash", "-lc", "exec 2>&1\n" + command],
           undefined,
           signal,
         );
+        log("Завершено · код 0", content, "output");
       } catch (e) {
         if (signal.aborted) throw e;
-        content = "Error: " + e.message;
+        content = "Error: " + (e.output || e.message);
+        log("Ошибка команды", content, "error");
       }
       messages.push({
         role: "tool",
@@ -219,7 +253,7 @@ async function api(a, p, prompt, signal, log, model, reviewing) {
   }
   return "CONTINUE: Tool budget reached. Inspect working tree.";
 }
-export async function execute(a, p, j, signal, log, reviewPrompt) {
+export async function execute(a, p, j, signal, log = () => {}, reviewPrompt) {
   const reviewing = Boolean(reviewPrompt);
   const model = reviewing ? a.model : j.model || a.model;
   const prompt = reviewPrompt || context(p, j);
@@ -227,11 +261,13 @@ export async function execute(a, p, j, signal, log, reviewPrompt) {
   if (a.type === "api")
     answer = await api(a, p, prompt, signal, log, model, reviewing);
   else {
+    const stream = cliEvents(a.type, log);
     const args =
       a.type === "codex"
         ? [
             "codex",
             "exec",
+            "--json",
             "--skip-git-repo-check",
             ...(reviewing
               ? [
@@ -277,12 +313,14 @@ export async function execute(a, p, j, signal, log, reviewPrompt) {
         ],
         prompt,
         signal,
+        stream.line,
       );
     } catch (e) {
+      if (stream.error) throw Error(scrub(stream.error, a, p));
       if (signal.aborted || a.type !== "claude" || !e.output) throw e;
       answer = e.output;
     }
-    if (a.type === "claude") answer = claudeData(a, p, answer);
+    answer = a.type === "claude" ? claudeData(a, p, answer) : stream.result();
   }
   if (/^(you.ve hit your limit|usage limit|rate limit)/i.test(answer?.trim()))
     throw Error("usage limit");

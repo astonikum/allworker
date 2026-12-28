@@ -1,3 +1,4 @@
+import { scrub } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover } from "./providers.js";
 import { terminals } from "./terminal.js";
@@ -103,25 +104,52 @@ async function work(p, j, a) {
   if (!reviewing) {
     j.author = a.id;
     j.agent = a.name;
-    j.usedModel = j.model || a.model;
+    j.usedModel = j.model || a.model || a.defaultModel;
   }
   a.last = stamp();
   if (!reviewing) j.attempts++;
-  const log = (s) => {
-    j.events.push(s);
-    save();
+  const activity = (j.activity ??= j.events.map((title) => ({ title })));
+  let size = activity.reduce(
+    (n, row) => n + row.title.length + (row.body?.length || 0),
+    0,
+  );
+  let checkpoint;
+  const log = (title, body = "", kind = "step") => {
+    if (ctrl.signal.aborted || size > 2000000) return;
+    title = scrub(title, a, p).slice(0, 512);
+    body = scrub(body, a, p);
+    if (body.length > 64000)
+      body =
+        body.slice(0, 32000) +
+        "\n… часть вывода пропущена …\n" +
+        body.slice(-32000);
+    activity.push({ at: stamp(), kind, title, body });
+    size += title.length + body.length;
+    if (size > 2000000)
+      activity.push({ at: stamp(), title: "Достигнут лимит журнала" });
+    // Stream from memory, checkpoint bursts together without invalidating the entire UI.
+    checkpoint ??= setTimeout(() => {
+      checkpoint = undefined;
+      persist();
+    }, 2000);
   };
   log(
     (reviewing ? "Ревью · " : "") +
       a.name +
       " · " +
-      (reviewing ? a.model : j.usedModel || "по умолчанию") +
+      ((reviewing ? a.model || a.defaultModel : j.usedModel) ||
+        "по умолчанию") +
       " · попытка " +
       j.attempts,
   );
+  save();
   try {
     if (reviewing) {
-      const verdict = await review(a, p, j, ctrl.signal, log, j.baseline);
+      const verdict = scrub(
+        await review(a, p, j, ctrl.signal, log, j.baseline),
+        a,
+        p,
+      );
       if (ctrl.signal.aborted) return;
       j.verdict = verdict;
       log(a.name + " · " + verdict);
@@ -151,7 +179,7 @@ async function work(p, j, a) {
       }
       if (ctrl.signal.aborted) return;
     }
-    let result = await execute(a, p, j, ctrl.signal, log);
+    let result = scrub(await execute(a, p, j, ctrl.signal, log), a, p);
     if (ctrl.signal.aborted) return;
     if (/^QUESTION:/i.test(result)) {
       j.status = "question";
@@ -166,23 +194,24 @@ async function work(p, j, a) {
       j.fingerprint = fingerprint(manifest);
     }
     if (!/^CONTINUE:/i.test(result) && p.test) {
-      log("Проверка · " + p.test);
+      log("Проверка", p.test, "command");
       try {
-        await run(
+        const output = await run(
           p,
-          ["timeout", "120", "bash", "-lc", p.test],
+          ["timeout", "120", "bash", "-lc", "exec 2>&1\n" + p.test],
           undefined,
           ctrl.signal,
         );
-        log("Проверка пройдена");
+        log("Проверка пройдена", output, "output");
       } catch (e) {
         if (ctrl.signal.aborted) return;
         result = "CONTINUE: Check failed: " + e.message;
-        log("Проверка не пройдена");
+        log("Проверка не пройдена", e.output || e.message, "error");
       }
     }
     if (ctrl.signal.aborted) return;
     if (/^CONTINUE:/i.test(result)) {
+      log("Требуется продолжение", result.slice(9).trim(), "message");
       j.notes += "\n" + result;
       j.answer = result;
       j.status = j.attempts < 4 ? "queued" : "failed";
@@ -220,9 +249,11 @@ async function work(p, j, a) {
       j.answer = "Лимит провайдера";
     } else {
       j.status = "failed";
-      j.answer = e.message;
+      j.answer = scrub(e.message, a, p);
+      log("Ошибка", j.answer, "error");
     }
   } finally {
+    clearTimeout(checkpoint);
     if (["failed", "done", "cancelled"].includes(j.status)) {
       if (j.status === "done") delete j.baseline;
       delete j.candidate;
@@ -276,18 +307,40 @@ async function reset(p, j) {
   }
 }
 async function action(b) {
-  if (b.op === "state")
+  if (b.op === "state" || b.op === "activity") {
+    const job =
+      b.watch &&
+      projects
+        .find((p) => p.id === b.project)
+        ?.jobs.find((j) => j.id === b.watch);
+    const from = Number.isSafeInteger(b.from) && b.from >= 0 ? b.from : 0;
+    const tail =
+      job?.activity?.length > from
+        ? { job: job.id, from, rows: job.activity.slice(from) }
+        : undefined;
+    if (b.op === "activity") return { tail };
     return b.revision === revision
-      ? { revision }
+      ? { revision, tail }
       : {
           revision,
+          tail,
           projects: projects.map(({ githubKey, jobs, ...p }) => ({
             ...p,
             legacyGithub: Boolean(p.github && !githubKey),
-            jobs: jobs.map(({ candidate, baseline, fingerprint, ...j }) => ({
-              ...j,
-              reviewing: Boolean(candidate),
-            })),
+            jobs: jobs.map(
+              ({
+                candidate,
+                baseline,
+                fingerprint,
+                activity,
+                notes,
+                ...j
+              }) => ({
+                count: activity?.length,
+                ...j,
+                reviewing: Boolean(candidate),
+              }),
+            ),
           })),
           agents: agents.map(({ key, url, auth, ...a }) => ({
             connected: a.type === "api" || Boolean(auth),
@@ -295,6 +348,7 @@ async function action(b) {
             hasKey: Boolean(key),
           })),
         };
+  }
   if (b.op === "project") {
     const id = randomUUID();
     const p = {
@@ -378,7 +432,7 @@ async function action(b) {
         ),
       ),
     ];
-    return { models: a.models, quota: a.quota };
+    return { models: a.models, quota: a.quota, defaultModel: a.defaultModel };
   }
   if (b.op === "toggle") {
     check(a);
@@ -497,6 +551,12 @@ async function action(b) {
     const message = str(b.text, 4000);
     j.notes += "\n" + j.answer + "\nUser correction: " + message;
     j.events.push("Корректировка · " + message);
+    j.activity?.push({
+      at: stamp(),
+      title: "Корректировка",
+      body: message,
+      kind: "message",
+    });
     const running = j.status === "running";
     if (running) j.preferred = j.author;
     delete j.candidate;
@@ -528,6 +588,7 @@ async function action(b) {
     ["queued", "running", "question"].includes(j.status)
   ) {
     const running = j.status === "running";
+    j.activity?.push({ at: stamp(), title: "Остановлено пользователем" });
     j.status = "cancelled";
     delete j.candidate;
     if (running) await reset(p, j);
@@ -672,9 +733,16 @@ async function handle(req, res) {
     }
     const value = await action(b);
     if (
-      !["state", "files", "file", "screen", "repos", "git", "diff"].includes(
-        b.op,
-      )
+      ![
+        "state",
+        "activity",
+        "files",
+        "file",
+        "screen",
+        "repos",
+        "git",
+        "diff",
+      ].includes(b.op)
     )
       save();
     res.end(

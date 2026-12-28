@@ -258,7 +258,7 @@ function paint() {
        return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${dateFormat.format(modified)}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
      })
      .join("") || "<p>Папка пуста</p>"
- }</div><footer>${files.length} объектов</footer>`;
+ }</div><footer>Всего ${files.length}</footer>`;
 }
 
 let correction,
@@ -290,6 +290,7 @@ async function api(op, b = {}, withState = false) {
   };
   const read = [
     "state",
+    "activity",
     "files",
     "file",
     "repos",
@@ -387,10 +388,16 @@ const timeFormat = new Intl.DateTimeFormat("ru", {
 const time = (t) => timeFormat.format(t);
 async function sync(force = false) {
   const id = ++syncId;
+  const watch =
+    view === "chat" && current?.status === "running" ? current.id : undefined;
   const next = await api("state", {
+    watch,
+    from: timeline.get(watch)?.length || 0,
     revision: force ? undefined : state.revision,
   });
   if (id !== syncId) return;
+  appendRows(next.tail);
+  delete next.tail;
   if (!next.projects) {
     if (
       view !== "agents" ||
@@ -421,9 +428,7 @@ function render(force = true) {
   }
   const draft = $("#draft"),
     text = draft?.value,
-    focus = document.activeElement === draft,
-    selected = $("#target")?.value,
-    previousModel = $("#model")?.value;
+    focus = document.activeElement === draft;
   const area = $(".feed"),
     bottom = area ? area.scrollHeight - area.scrollTop - area.clientHeight : 0,
     top = area?.scrollTop;
@@ -436,15 +441,11 @@ function render(force = true) {
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
     $("#draft").value = text || "";
-    if (
-      mode === "task" &&
-      selected &&
-      selected !== p.reviewer &&
-      agent(selected)
-    )
-      $("#target").value = selected;
-    taskModel(previousModel);
-    if (focus) $("#draft").focus();
+    taskModel();
+    if (focus) {
+      $("#draft").focus();
+      $("#draft").setSelectionRange(draft.selectionStart, draft.selectionEnd);
+    }
     $(".feed").scrollTop = bottom < 60 || force ? $(".feed").scrollHeight : top;
   }
 }
@@ -507,26 +508,69 @@ function modelList(a) {
     .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`)
     .join("");
 }
-function taskModel(value = "") {
-  const a = agent($("#target").value);
-  const el = $("#model");
-  el.hidden = !a;
-  if (!a) return;
+const choices = new Map();
+function taskModel() {
+  const el = $("#model"),
+    target = $("#target");
+  const choice = choices.get(p.id);
+  if (mode === "correct") {
+    el.disabled = true;
+    el.innerHTML = `<option value="">${esc(current.usedModel || current.model || "Модель")}</option>`;
+    return;
+  }
+  if (choice && [...target.options].some((o) => o.value === choice.agent))
+    target.value = choice.agent;
+  const a = agent(target.value);
+  const options = a
+    ? modelList(a)
+    : [...target.options]
+        .slice(1)
+        .map((o) => {
+          const models = modelList(agent(o.value));
+          return models
+            ? `<optgroup label="${esc(o.text)}" data-agent="${o.value}">${models}</optgroup>`
+            : "";
+        })
+        .join("");
   el.innerHTML =
-    (a.model ? "" : '<option value="">По умолчанию</option>') + modelList(a);
-  if (value && [...el.options].some((o) => o.value === value)) el.value = value;
+    (a?.model
+      ? ""
+      : `<option value="">${esc(a?.defaultModel ? "Авто · " + a.defaultModel : "Модель")}</option>`) +
+    options;
+  el.disabled = !options;
+  if (
+    choice?.model &&
+    choice.agent === a?.id &&
+    [...el.options].some((o) => o.value === choice.model)
+  )
+    el.value = choice.model;
+}
+function defaultPicker(a) {
+  return `<label>Модель по умолчанию<select id="default-model">${a.type === "api" ? "" : `<option value="">Авто${a.defaultModel ? " · " + esc(a.defaultModel) : ""}</option>`}${modelList(a)}<option data-manual value="">Другая модель…</option></select></label>
+  <input name="model" aria-label="ID модели" hidden value="${esc(a.model)}" placeholder="ID модели">`;
+}
+function bindDefault(a) {
+  const select = $("#default-model"),
+    input = modal.querySelector("[name=model]");
+  select.value = a.model;
+  select.onchange = () => {
+    input.hidden = !select.selectedOptions[0]?.hasAttribute("data-manual");
+    input.required = !input.hidden || a.type === "api";
+    if (input.hidden) input.value = select.value;
+    else input.select();
+  };
 }
 function configure(a) {
   popup(
     esc(a.name),
     `<input type="hidden" name="agent" value="${a.id}">
- <label>Модель по умолчанию<input name="model" list="models" value="${esc(a.model)}" ${a.type === "api" ? "required" : ""} placeholder="Выберите или введите ID"></label>
- <datalist id="models">${modelList(a)}</datalist>
+ <div id="default-picker">${defaultPicker(a)}</div>
  ${a.type !== "claude" && a.connected !== false ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
  <div id="catalog"></div><div id="quota">${limits(a)}</div>
  ${a.type === "api" ? field("key", a.hasKey ? "Новый ключ API" : "Ключ API", "", "password", false) : ""}`,
     "configure",
   );
+  bindDefault(a);
 }
 
 function listing() {
@@ -538,7 +582,7 @@ function listing() {
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
       return agents
-        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.type)} · ${a.type === "api" ? "API" : "CLI"}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
+        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"))}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
         : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
     })
     .join("")}</article>`;
@@ -556,7 +600,7 @@ function chat() {
    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
    .join(
      "",
-   )}</select></label><select hidden id="model" aria-label="Модель задачи"></select><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
+   )}</select></label><select id="model" aria-label="Модель задачи"></select><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
  <aside><div class="tabs">${button("queue", "list-todo", "Задачи " + list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
  ${
    ["running", "question", "queued", "failed", "done", "cancelled"]
@@ -579,6 +623,104 @@ function media(s) {
     .map((m) => button("file", "paperclip", m[1], m[1], "./" + m[1]))
     .join("");
 }
+const timeline = new Map(),
+  expanded = new Map();
+const eventTime = new Intl.DateTimeFormat("ru", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+function formatted(text) {
+  return esc(text).replace(
+    /\x60{3}[^\n\x60]*\n([\s\S]*?)\x60{3}|\x60([^\n\x60]+)\x60|\*\*([^*]+)\*\*/g,
+    (_, block, code, bold) =>
+      block !== undefined
+        ? "<pre>" + block.trimEnd() + "</pre>"
+        : code !== undefined
+          ? "<code>" + code + "</code>"
+          : "<b>" + bold + "</b>",
+  );
+}
+function eventBody(row) {
+  if (!row.body) return "";
+  if (row.kind === "message")
+    return '<div class="comment">' + formatted(row.body) + "</div>";
+  if (row.kind === "file")
+    return row.body
+      .split("\n")
+      .map((line) => {
+        const file = line.match(/^[+~] (?:\/work\/|\.\/)?([^/].*)$/);
+        return file
+          ? button("file", "file-code", line, line, "./" + file[1])
+          : "<pre>" + esc(line) + "</pre>";
+      })
+      .join("");
+  return "<pre>" + esc(row.body.trimEnd()) + "</pre>";
+}
+function eventRow(row) {
+  const symbol =
+    {
+      command: "terminal",
+      output: "check",
+      file: "file-code",
+      error: "circle-alert",
+      message: "message-square",
+      usage: "chart-no-axes-column",
+      plan: "list-todo",
+      search: "search",
+    }[row.kind] || "circle";
+  return `<li class="${esc(row.kind || "step")}">${icon(symbol)}<div><div class="event-title">${esc(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
+}
+function activity(j) {
+  if (j.count == null)
+    return j.events.length
+      ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>`
+      : "";
+  const open = expanded.get(j.id) ?? j.status === "running";
+  const rows = timeline.get(j.id) || [];
+  return `<details data-job="${j.id}" class="activity" ${open ? "open" : ""}><summary>Ход работы · <span>${Math.max(j.count, rows.length)}</span></summary><ol aria-live="polite">${open ? rows.map(eventRow).join("") : ""}</ol></details>`;
+}
+function appendRows(tail) {
+  if (!tail) return;
+  const { job, from, rows } = tail;
+  const list = timeline.get(job) || [];
+  if (from !== list.length) return;
+  list.push(...rows);
+  timeline.set(job, list);
+  const el = $("#j" + job + " .activity");
+  if (!el) return;
+  el.querySelector("summary span").textContent = list.length;
+  if (!el.open) return;
+  const area = $(".feed");
+  const bottom = area.scrollHeight - area.scrollTop - area.clientHeight < 60;
+  el.querySelector("ol").insertAdjacentHTML(
+    "beforeend",
+    rows.map(eventRow).join(""),
+  );
+  if (bottom && current?.id === job) area.scrollTop = area.scrollHeight;
+}
+document.addEventListener(
+  "toggle",
+  async ({ target: el }) => {
+    const id = el.dataset.job;
+    if (!id || !el.isConnected) return;
+    expanded.set(id, el.open);
+    if (!el.open) return;
+    const list = timeline.get(id) || [];
+    const ol = el.querySelector("ol");
+    if (!ol.children.length) ol.innerHTML = list.map(eventRow).join("");
+    const job = p.jobs.find((j) => j.id === id);
+    if (!job || list.length >= job.count) return;
+    try {
+      const { tail } = await api("activity", { watch: id, from: list.length });
+      appendRows(tail);
+    } catch (e) {
+      warn(e);
+    }
+  },
+  true,
+);
+
 function message(j) {
   const a = agent(j.author || j.worker);
   return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
@@ -587,12 +729,10 @@ function message(j) {
    .map((x) => '<div class="user">' + esc(x) + "</div>")
    .join("")}
  <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
- ${j.usedModel || j.reviewer ? `<small class="meta">${esc(j.usedModel || j.model)}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
+ ${j.usedModel || j.model || j.reviewer ? `<small class="meta">${esc(j.usedModel || j.model)}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
- ${j.events.length ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>` : ""}
- <div class="answer">${esc(j.answer)
-   .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-   .replace(/`([^`]+)`/g, "<code>$1</code>")}</div>
+ ${activity(j)}
+ <div class="answer">${formatted(j.answer)}</div>
  ${media(j.answer)}${j.status === "question" ? button("correct", "reply", "Ответить") : ""}</section>`;
 }
 async function upload(file) {
@@ -732,6 +872,17 @@ async function click(op, id) {
           })
         : await api("previewModels", Object.fromEntries(new FormData(form)));
       if (!form.isConnected) return;
+      if (id) {
+        const updated = {
+          ...agent(id),
+          ...data,
+          model: form.elements.model.value,
+        };
+        $("#default-picker").innerHTML = defaultPicker(updated);
+        bindDefault(updated);
+        if (data.quota) $("#quota").innerHTML = limits(updated);
+        return;
+      }
       $("#models").innerHTML = modelList(data);
       $("#catalog").innerHTML = data.models.length
         ? '<label>Каталог<select><option value="">Выберите модель</option>' +
@@ -741,8 +892,7 @@ async function click(op, id) {
       $("#catalog").onchange = (e) => {
         if (e.target.value) form.elements.model.value = e.target.value;
       };
-      if (data.quota)
-        $("#quota").innerHTML = limits({ ...agent(id), quota: data.quota });
+
       return;
     }
     case "settings":
@@ -884,7 +1034,14 @@ document.oninput = (e) => {
         .includes(e.target.value.toLowerCase());
 };
 document.onchange = (e) => {
-  if (e.target.id === "target") taskModel();
+  if (e.target.id === "target" || e.target.id === "model") {
+    const option = $("#model").selectedOptions[0];
+    const model = e.target.id === "model" ? option.value : "";
+    const id =
+      $("#target").value || (model && option.parentElement.dataset.agent) || "";
+    choices.set(p.id, { agent: id, model });
+    taskModel();
+  }
   if (e.target.id === "file" && e.target.files[0])
     upload(e.target.files[0]).catch(warn);
 };
@@ -910,7 +1067,7 @@ async function poll() {
   } catch (e) {
     if (!modal.open) warn(e);
   } finally {
-    setTimeout(poll, 2300);
+    setTimeout(poll, view === "chat" && current ? 900 : 2300);
   }
 }
 poll();

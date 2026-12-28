@@ -1,4 +1,4 @@
-"""Use only the selected account's auth file, never another project's CLI history."""
+"""Run a CLI with a temporary account profile. Frame stdout separately from auth."""
 import json
 import os
 from pathlib import Path
@@ -14,7 +14,12 @@ with tempfile.TemporaryDirectory(dir='/dev/shm') as home:
     auth.write_text(json.dumps(payload['auth']))
     if payload['type'] == 'claude':
         Path(home, '.claude.json').write_text('{"hasCompletedOnboarding":true}')
-    result = subprocess.run(payload['args'], input=payload['input'].encode(), capture_output=True)
-    updated = json.loads(auth.read_text()) if auth.is_file() else None
-    print(json.dumps([updated, result.returncode, result.stdout.decode(errors='replace'),
-                      result.stderr[-2000:].decode(errors='replace')]))
+    with tempfile.TemporaryFile(dir=home) as prompt, tempfile.TemporaryFile(dir=home) as errors:
+        prompt.write(payload['input'].encode())
+        prompt.seek(0)
+        with subprocess.Popen(payload['args'], stdin=prompt, stdout=subprocess.PIPE, stderr=errors) as proc:
+            for line in proc.stdout:
+                print(json.dumps(['line', line.decode(errors='replace')], ensure_ascii=False), flush=True)
+        errors.seek(max(0, errors.tell() - 2000))
+        updated = json.loads(auth.read_text()) if auth.is_file() else None
+        print(json.dumps(['exit', updated, proc.returncode, errors.read().decode(errors='replace')]))
