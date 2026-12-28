@@ -12,6 +12,8 @@
   --surface: #fff;
   --stroke: #d5d7e1;
   --hover: #e8eaf2;
+  --warning: #805100;
+  --amber: #fff5cf;
   --positive: #146747;
   --mint: #def6e9;
   --danger: #ac3d39;
@@ -43,6 +45,8 @@ html[data-theme="dark"] {
   --tint: #2b2e50;
   --primary: #595bda;
   --primary-hover: #494bc0;
+  --warning: #ffda7d;
+  --amber: #362d18;
   --positive: #88e2b9;
   --mint: #153c32;
   --danger: #ff999e;
@@ -1322,8 +1326,72 @@ dialog [role="alert"] {
 .activity .output svg {
   color: var(--positive);
 }
-.activity .error {
-  color: var(--danger);
+.activity .error,
+.activity .error .facts,
+.problem,
+.problem .facts,
+.feed header .failed,
+.job.failed svg {
+  color: var(--warning);
+}
+.notices,
+.answer.problem:not(:empty) {
+  margin: 12px 0 12px 42px;
+  padding: 3px 14px;
+  font-size: 13px;
+  color: var(--warning);
+  background: var(--amber);
+  border-radius: 12px;
+}
+.answer.problem:not(:empty) {
+  padding-block: 10px;
+}
+.notices details {
+  margin: 0;
+  padding-block: 9px;
+  white-space: normal;
+}
+.notices :is(.facts, .stamp, .stamp b, details, .count),
+.problem details {
+  color: inherit;
+}
+.notices .count {
+  background: transparent;
+  padding: 0;
+  min-width: 0;
+}
+.notice {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  padding-block: 10px;
+}
+.notice-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+.notice-title time {
+  white-space: nowrap;
+}
+.notice .facts {
+  margin-top: 4px;
+  gap: 5px 10px;
+}
+.notice .cause {
+  margin-top: 5px;
+}
+.notice + .notice,
+.notices details + .notice {
+  border-top: 1px solid color-mix(in srgb, var(--warning) 20%, transparent);
+}
+@media (max-width: 760px) {
+  .notices,
+  .answer.problem:not(:empty) {
+    margin-left: 4px;
+  }
 }
 .event-title {
   display: flex;

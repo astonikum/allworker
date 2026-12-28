@@ -20,7 +20,7 @@ import {
   docker,
   run,
   provision,
-  pick,
+  route,
   execute,
   settings,
   retryDelay,
@@ -103,9 +103,19 @@ const str = (v, max = 100) => {
 };
 
 const stamp = () => Date.now();
+function notice(j, type, fields) {
+  (j.notices ??= []).push({ at: stamp(), type, ...fields });
+}
 for (const p of projects)
   for (const j of p.jobs)
-    if (j.status === "running") {
+    if (j.status === "queued" && j.answer === "Лимит провайдера") {
+      j.quotaWait = true;
+      j.answer = "";
+      notice(j, "limit", {
+        at: j.activity?.at(-1)?.at || stamp(),
+        name: agents.find((a) => a.id === j.worker)?.name || j.agent,
+      });
+    } else if (j.status === "running") {
       delete j.candidate;
       j.status = "failed";
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
@@ -147,15 +157,40 @@ async function pollQuotas() {
   setTimeout(pollQuotas, 120000).unref();
 }
 void pollQuotas();
-async function work(p, j, a) {
+async function work(p, j, a, config) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
+  const reviewing = Boolean(j.candidate);
+  const previous = !reviewing && (j.author || j.target);
+  const { model, effort } = config;
+  if (previous && previous !== a.id) {
+    const from = agents.find((x) => x.id === previous);
+    notice(j, "switch", {
+      from: from?.name || j.agent,
+      name: a.name,
+      model,
+      effort,
+      limited: Boolean(j.quotaWait || from?.until > stamp()),
+    });
+  } else if (j.quotaWait || j.retryAt) {
+    notice(j, "resume", {
+      name: a.name,
+      model,
+      effort,
+      limited: Boolean(j.quotaWait),
+    });
+  }
+  delete j.quotaWait;
+  delete j.waitUntil;
   delete j.retryAt;
   j.status = "running";
   j.answer = "";
-  const reviewing = Boolean(j.candidate);
-  const { model, effort } = settings(a, reviewing ? undefined : j);
   if (!reviewing) {
+    // Keep the first automatic selection as the goal across fallback attempts.
+    if (!j.target && !j.model) {
+      j.model = model;
+      j.effort = effort;
+    }
     j.author = a.id;
     j.agent = a.name;
     j.usedModel = model;
@@ -233,7 +268,11 @@ async function work(p, j, a) {
       }
       if (ctrl.signal.aborted) return;
     }
-    let result = scrub(await execute(a, p, j, ctrl.signal, log), a, p);
+    let result = scrub(
+      await execute(a, p, j, ctrl.signal, log, undefined, config),
+      a,
+      p,
+    );
     if (ctrl.signal.aborted) return;
     if (/^QUESTION:/i.test(result)) {
       j.status = "question";
@@ -260,6 +299,7 @@ async function work(p, j, a) {
       } catch (e) {
         if (ctrl.signal.aborted) return;
         result = "CONTINUE: Check failed: " + e.message;
+        notice(j, "problem", { name: a.name, reason: "Проверка не пройдена" });
         log("Проверка не пройдена", e.output || e.message, "error");
       }
     }
@@ -288,23 +328,34 @@ async function work(p, j, a) {
         e.message,
       )
     ) {
-      const reset = a.quota?.windows.find(
-        (w) => (w.used >= 100 || w.status === "rejected") && w.reset > stamp(),
-      )?.reset;
+      const reset = Math.max(
+        0,
+        ...(a.quota?.windows || [])
+          .filter(
+            (w) =>
+              (w.used >= 100 || w.remaining === 0 || w.status === "rejected") &&
+              (a.type !== "codex" || w.unit === "codex") &&
+              w.reset > stamp(),
+          )
+          .map((w) => w.reset),
+      );
       const retry = stamp() + e.delay * 1000;
-      a.until =
+      a.until = Math.max(
+        reset,
         e.delay > 0 && Number.isFinite(new Date(retry).getTime())
           ? retry
-          : reset || stamp() + 300000;
+          : reset || stamp() + 300000,
+      );
       log(a.name + " · лимит до " + new Date(a.until).toISOString());
-      j.limits = (j.limits || 0) + 1;
+      notice(j, "limit", { name: a.name });
+      j.quotaWait = true;
       if (!reviewing) j.interruptions = (j.interruptions || 0) + 1;
-      j.status = j.limits < 4 ? "queued" : "failed";
-      j.answer = "Лимит провайдера";
+      j.status = "queued";
     } else {
       const delay = retryDelay(e, j.failures || 0);
       const error = scrub(e.message, a, p);
       log("Ошибка", error, "error");
+      notice(j, "problem", { name: a.name, reason: error.slice(0, 240) });
       j.answer = error;
       if (delay) {
         j.failures = (j.failures || 0) + 1;
@@ -340,12 +391,16 @@ function tick() {
     if (active.has(p.id) || resetting.has(p.id)) continue;
     const j = p.jobs.find((j) => ["queued", "question"].includes(j.status));
     if (j?.status !== "queued" || j.retryAt > stamp()) continue;
-    const a = pick(agents, j, busy);
+    const { agent: a, config, waitUntil } = route(agents, j, busy);
     if (a) {
       delete j.preferred;
       busy.add(a.id);
       j.worker = a.id;
-      void work(p, j, a);
+      void work(p, j, a, config);
+    } else if (j.waitUntil !== waitUntil) {
+      j.waitUntil = waitUntil;
+      if (waitUntil) j.quotaWait = true;
+      save();
     }
   }
 }
@@ -655,7 +710,7 @@ async function action(b) {
     delete j.candidate;
     delete j.verdict;
     delete j.retryAt;
-    j.limits = j.failures = j.interruptions = 0;
+    j.failures = j.interruptions = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
@@ -676,7 +731,7 @@ async function action(b) {
     delete j.candidate;
     delete j.verdict;
     delete j.retryAt;
-    j.limits = j.failures = j.interruptions = 0;
+    j.failures = j.interruptions = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
@@ -690,6 +745,8 @@ async function action(b) {
     j.activity?.push({ at: stamp(), title: "Остановлено пользователем" });
     delete j.retryAt;
     j.status = "cancelled";
+    delete j.quotaWait;
+    delete j.waitUntil;
     delete j.candidate;
     if (running) await reset(p, j);
     return;

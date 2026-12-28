@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   pick,
+  route,
   context,
   execute,
   settings,
@@ -9,7 +10,7 @@ import {
   retryDelay,
 } from "./worker.js";
 import { createServer } from "node:http";
-test("auto excludes busy, paused and limited providers and respects a pinned agent", () => {
+test("auto excludes busy, paused and limited providers and falls back only for a quota pause", () => {
   const agents = ["a", "b", "c", "d"].map((id, i) => ({
     id,
     enabled: i !== 2,
@@ -18,7 +19,7 @@ test("auto excludes busy, paused and limited providers and respects a pinned age
   }));
   const busy = new Set(["b"]);
   assert.equal(pick(agents, {}, busy, 50).id, "d");
-  assert.equal(pick(agents, { target: "a" }, busy, 50), undefined);
+  assert.equal(pick(agents, { target: "a" }, busy, 50).id, "d");
   assert.equal(pick(agents, { target: "a" }, busy, 100).id, "a");
 });
 test("context keeps rules, current correction and recent results only", () => {
@@ -137,4 +138,57 @@ test("continuations inherit interrupted goals and progress, excluding raw comman
     /original goal.*correct.*edited component.*updated.js.*new request/s,
   );
   assert.doesNotMatch(prompt, /raw output/);
+});
+
+test("quota fallback prefers the same model and level, never the reviewer", () => {
+  const agents = ["primary", "other", "same", "match", "review"].map(
+    (id, i) => ({
+      id,
+      type: "codex",
+      enabled: true,
+      auth: {},
+      last: i,
+      until: i === 0 ? 100 : 0,
+      defaultModel: "basic",
+      models: i === 1 ? ["basic"] : ["basic", "astra"],
+      efforts: {
+        astra: { levels: i === 2 ? ["high"] : ["high", "persistent"] },
+      },
+    }),
+  );
+  const job = {
+    target: "primary",
+    reviewer: "review",
+    model: "astra",
+    effort: "persistent",
+  };
+  const busy = new Set();
+  const choice = route(agents, job, busy, 10);
+  assert.equal(choice.agent.id, "match");
+  assert.deepEqual(choice.config, { model: "astra", effort: "persistent" });
+  busy.add("match");
+  assert.deepEqual(route(agents, job, busy, 10).config, {
+    model: "astra",
+    effort: "",
+  });
+  busy.add("same");
+  assert.deepEqual(route(agents, job, busy, 10).config, {
+    model: "basic",
+    effort: "",
+  });
+  busy.add("other");
+  assert.equal(route(agents, job, busy, 10).waitUntil, 100);
+  busy.add("primary");
+  assert.equal(pick(agents, job, new Set(["primary"]), 100), undefined);
+  assert.equal(pick(agents, job, new Set(), 100).id, "primary");
+  agents[4].until = 200;
+  assert.equal(
+    route(
+      agents,
+      { ...job, candidate: "draft", author: "match" },
+      new Set(),
+      100,
+    ).waitUntil,
+    200,
+  );
 });

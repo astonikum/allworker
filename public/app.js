@@ -537,7 +537,9 @@ function dateTime(ms) {
 function limits(a) {
   const q = a.quota;
   if (!q?.windows.length)
-    return a.quotaError ? "<small>Квота недоступна</small>" : "";
+    return a.quotaError
+      ? '<small class="problem">Квота недоступна</small>'
+      : "";
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
@@ -582,7 +584,7 @@ function limits(a) {
     })
     .join(
       "",
-    )}</div><div class="facts measured">${fact("cpu", "Источник", q.model)}${a.quotaError ? '<b class="failed">Нет связи</b>' : ""}<span>Последний замер</span>${dateTime(q.at)}</div>`;
+    )}</div><div class="facts measured">${fact("cpu", "Источник", q.model)}${a.quotaError ? '<b class="problem">Нет связи</b>' : ""}<span>Последний замер</span>${dateTime(q.at)}</div>`;
 }
 function autoOption(value) {
   return value
@@ -760,7 +762,7 @@ function listing() {
       ${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}
     </div>
     <div class="facts">${modelFacts(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort)}
-      <span class="availability ${job ? "running" : status === "Свободен" ? "done" : ""}">${status}</span>
+      <span class="availability ${job ? "running" : status === "Свободен" ? "done" : limited || !a.connected ? "problem" : ""}">${status}</span>
       ${job ? fact("box", "Проект", job.name) : limited && !a.quota?.windows.some((w) => w.reset === a.until) ? dateTime(a.until) : ""}
     </div>${limits(a)}</section>`;
     })
@@ -901,7 +903,7 @@ function eventRow(row) {
       plan: "list-todo",
       search: "search",
     }[row.kind] || "circle";
-  return `<li class="${esc(row.kind || "step")}${row.title === "Корректировка" ? " edit" : ""}">${icon(symbol)}<div><div class="event-title">${eventTitle(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
+  return `<li class="${esc(row.kind || "step")}${row.title === "Корректировка" ? " edit" : / · лимит до |^Повтор через /.test(row.title) ? " problem" : ""}">${icon(symbol)}<div><div class="event-title">${eventTitle(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
 }
 function activity(j) {
   if (j.count == null) {
@@ -968,6 +970,7 @@ function answer(j) {
   if (j.status !== "failed" && !j.retryAt)
     return formatted(j.answer) + media(j.answer);
   const raw = j.answer.trim();
+  if (raw && j.notices?.at(-1)?.reason === raw) return "";
   const reason = /exec runtime was replaced/i.test(raw)
     ? "Среда выполнения Codex перезапустилась во время команды."
     : /CLI недоступен/i.test(raw)
@@ -987,6 +990,38 @@ function jobAgent(j) {
     ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name || "Ревью")
     : esc(j.agent || agent(j.target)?.name || "Авто");
 }
+function alertRow(n) {
+  const title = {
+    limit: "Квота исчерпана",
+    switch: n.limited ? "Смена агента из-за лимита" : "Смена агента",
+    resume: n.limited
+      ? "Квота доступна, работа продолжена"
+      : "Повторный запуск",
+    problem: "Проблема агента",
+  }[n.type];
+  const symbol =
+    n.type === "switch"
+      ? "arrow-right-left"
+      : n.type === "resume"
+        ? "rotate-ccw"
+        : "triangle-alert";
+  return `<div class="notice">${icon(symbol)}<div><div class="notice-title"><b>${esc(title)}</b><time>${eventTime.format(n.at)}</time></div>
+    <div class="facts">${n.from ? `<span>${esc(n.from)}</span>${icon("arrow-right")}` : ""}<strong>${esc(n.name)}</strong>${modelFacts(n.model, n.effort)}</div>
+    ${n.reason ? `<div class="cause">${eventTitle(n.reason)}</div>` : ""}
+  </div></div>`;
+}
+function notices(j) {
+  const rows = j.notices || [];
+  const wait = j.status === "queued" && j.quotaWait;
+  if (!rows.length && !wait) return "";
+  return `<div class="notices" role="status">${rows.length > 3 ? `<details><summary>Предыдущие события${counter(rows.length - 2)}</summary>${rows.slice(0, -2).map(alertRow).join("")}</details>` : ""}
+    ${rows
+      .slice(rows.length > 3 ? -2 : 0)
+      .map(alertRow)
+      .join("")}
+    ${wait ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>` : ""}
+  </div>`;
+}
 function message(j) {
   const a = agent(j.reviewing ? j.reviewer : j.author || j.worker);
   return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
@@ -1001,7 +1036,8 @@ function message(j) {
  <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
- <div class="answer">${answer(j)}</div>
+ ${notices(j)}
+ <div class="answer${j.status === "failed" || j.retryAt ? " problem" : ""}">${answer(j)}</div>
  ${j.status === "question" ? button("correct", "reply", "Ответить") : ""}</section>`;
 }
 async function upload(file) {
