@@ -812,13 +812,19 @@ document.addEventListener(
       ol.scrollTop = ol.scrollHeight;
     }
     const job = p.jobs.find((j) => j.id === id);
-    if (!job || list.length >= job.count) return;
-    try {
-      const { tail } = await api("activity", { watch: id, from: list.length });
-      appendRows(tail);
-    } catch (e) {
-      warn(e);
+    if (job && list.length < job.count) {
+      try {
+        const { tail } = await api("activity", {
+          watch: id,
+          from: list.length,
+        });
+        appendRows(tail);
+      } catch (e) {
+        warn(e);
+      }
     }
+    if (el.open && el.querySelector("summary") === document.activeElement)
+      el.scrollIntoView({ block: "nearest" });
   },
   true,
 );
