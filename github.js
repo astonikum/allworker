@@ -7,19 +7,24 @@ export async function accountFor(token, request = fetch) {
   if (typeof token !== "string" || !/^[\x21-\x7e]{1,1024}$/.test(token))
     throw Error("Введите токен GitHub без пробелов и переносов строк");
   let response;
-  try {
-    response = await request("https://api.github.com/user", {
-      headers: {
-        Authorization: "Bearer " + token,
-        "User-Agent": "Allworker",
-        Accept: "application/vnd.github+json",
-      },
-      redirect: "error",
-      signal: AbortSignal.timeout(12000),
-    });
-  } catch {
-    throw Error("Сервер не смог связаться с api.github.com");
+  for (const ms of [4000, 8000]) {
+    try {
+      response = await request("https://api.github.com/user", {
+        headers: {
+          Authorization: "Bearer " + token,
+          "User-Agent": "Allworker",
+          Accept: "application/vnd.github+json",
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(ms),
+      });
+      break;
+    } catch {
+      // Retry transport failures only. A GitHub response is authoritative.
+    }
   }
+  if (!response)
+    throw Error("Сервер не смог связаться с api.github.com. Повторите позже.");
   if (response.status === 401)
     throw Error(
       "GitHub отклонил токен (401). Проверьте его значение и срок действия.",

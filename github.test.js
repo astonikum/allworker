@@ -51,3 +51,15 @@ test("unavailable server secret leaves existing project auth intact", async (t) 
   );
   assert.deepEqual(p, { githubKey: "original", github: true });
 });
+
+test("a dropped connection is retried once and 401 is never retried", async () => {
+  let calls = 0;
+  const request = async () => {
+    if (++calls === 1) throw Error("timeout");
+    return new Response(null, { status: 401 });
+  };
+  await assert.rejects(accountFor("fixture", request), /401/);
+  assert.equal(calls, 2);
+  await assert.rejects(accountFor("fixture", request), /401/);
+  assert.equal(calls, 3);
+});
