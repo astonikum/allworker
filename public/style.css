@@ -1148,3 +1148,26 @@ dialog [role="alert"] {
   color: var(--blue);
   background: var(--tint);
 }
+.activity ol {
+  max-height: 48dvh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.activity .output-text,
+.answer .diagnostic {
+  margin: 4px 0;
+  min-width: 0;
+}
+.output-text summary {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font:
+    12px/1.7 Menlo,
+    Consolas,
+    monospace;
+}
+.activity .output-text pre {
+  max-height: none;
+}

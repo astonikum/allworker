@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pick, context, execute, settings, modelArgs } from "./worker.js";
+import {
+  pick,
+  context,
+  execute,
+  settings,
+  modelArgs,
+  retryDelay,
+} from "./worker.js";
 import { createServer } from "node:http";
 test("auto excludes busy, paused and limited providers and respects a pinned agent", () => {
   const agents = ["a", "b", "c", "d"].map((id, i) => ({
@@ -38,19 +45,19 @@ test("effort stays with its model and an explicit choice overrides the agent", (
   assert.equal(settings(a, { model: "other" }).effort, "");
   assert.equal(settings(a, { effort: "" }).effort, "");
   const { model, effort } = settings(a, { effort: "low" });
-  assert.deepEqual(modelArgs("codex", model, effort), [
+  assert.deepEqual(modelArgs(model, effort), [
     "--model",
     "demo",
-    "-c",
-    'model_reasoning_effort="low"',
+    "--effort",
+    "low",
   ]);
-  assert.deepEqual(modelArgs("claude", "opus", "max"), [
+  assert.deepEqual(modelArgs("opus", "max"), [
     "--model",
     "opus",
     "--effort",
     "max",
   ]);
-  assert.deepEqual(modelArgs("codex", undefined, ""), []);
+  assert.deepEqual(modelArgs(undefined, ""), []);
 });
 test("API observes retry-after, then returns a question", async (t) => {
   let n = 0;
@@ -83,4 +90,51 @@ test("an unconnected CLI cannot take tasks", () => {
   assert.equal(pick([a], {}, new Set()), undefined);
   a.auth = { tokens: { access_token: "test" } };
   assert.equal(pick([a], {}, new Set()), a);
+});
+test("transient faults back off, respect provider delays and eventually stop", () => {
+  const err = Error("API HTTP 503");
+  assert.equal(retryDelay(err, 0), 15000);
+  assert.equal(retryDelay(err, 1), 60000);
+  assert.equal(retryDelay(err, 6), 0);
+  err.delay = 120;
+  assert.equal(retryDelay(err, 0), 120000);
+  for (const reason of [
+    "API HTTP 401",
+    "Файлы изменились",
+    "permission denied",
+    "invalid model",
+    "API HTTP 404",
+  ])
+    assert.equal(retryDelay(Error(reason), 0), 0);
+  for (const reason of [
+    "The exec runtime was replaced",
+    "CLI недоступен. Проверьте контейнер.",
+    "Истекло время выполнения CLI",
+    "fetch failed",
+    "stream disconnected",
+  ])
+    assert.ok(retryDelay(Error(reason), 0));
+});
+test("continuations inherit interrupted goals and progress, excluding raw command output", () => {
+  const activity = [
+    { kind: "message", body: "edited component" },
+    { kind: "output", body: "raw output" },
+  ];
+  const prev = {
+    status: "failed",
+    text: "original goal",
+    events: ["Корректировка · correct"],
+    activity,
+  };
+  const task = {
+    text: "continue",
+    notes: "new request",
+    activity: [{ kind: "file", body: "+ updated.js" }, { kind: "step" }],
+  };
+  const prompt = context({ jobs: [prev, task] }, task);
+  assert.match(
+    prompt,
+    /original goal.*correct.*edited component.*updated.js.*new request/s,
+  );
+  assert.doesNotMatch(prompt, /raw output/);
 });

@@ -57,3 +57,22 @@ test("Claude tools expose only public text; known credentials and auth headers a
   );
   assert.doesNotMatch(body, /secret-value|test-gh|abc|mysecret|sk-long/);
 });
+test("structured Codex replies keep protocol status out of the visible answer", () => {
+  for (const status of ["DONE", "CONTINUE", "QUESTION"]) {
+    const rows = [];
+    const stream = cliEvents("codex", (...args) => rows.push(args), true);
+    const emit = (text) =>
+      stream.line(
+        JSON.stringify({
+          type: "item.completed",
+          item: { type: "agent_message", text },
+        }),
+      );
+    emit("Progress");
+    emit(JSON.stringify({ status, answer: "/work" }));
+    assert.throws(() => stream.result());
+    stream.line('{"type":"turn.completed"}');
+    assert.equal(stream.result(), status + ": /work");
+    assert.deepEqual(rows, [["Сообщение", "Progress", "message"]]);
+  }
+});

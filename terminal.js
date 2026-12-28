@@ -5,6 +5,35 @@ import { WebSocketServer } from "ws";
 
 const bridge = readFileSync("terminal.py", "utf8");
 
+function loginProcess() {
+  return spawn("docker", [
+    ...isolated,
+    "timeout",
+    "990",
+    "sh",
+    "-c",
+    'IFS= read -r provider && exec timeout 900 python3 -c "$1" . "$provider"',
+    "sh",
+    bridge,
+  ]);
+}
+
+let standby;
+export function prepareLogin() {
+  if (standby) return;
+  const proc = (standby = loginProcess());
+  const discard = () => {
+    if (standby === proc) {
+      standby = undefined;
+      proc.stdin.end();
+    }
+  };
+  proc.on("error", discard);
+  proc.stdin.on("error", discard);
+  proc.once("close", discard);
+  setTimeout(discard, 90000).unref();
+}
+
 export function terminals(server, session, authorize, connected) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 262144 });
   server.on("upgrade", (req, socket, head) => {
@@ -29,32 +58,20 @@ export function terminals(server, session, authorize, connected) {
     }
     sockets.handleUpgrade(req, socket, head, (ws) => {
       ws.session = id;
-      const proc = spawn(
-        "docker",
-        agentId
-          ? [
-              ...isolated,
-              "timeout",
-              "900",
-              "python3",
-              "-c",
-              bridge,
-              ".",
-              project.type,
-            ]
-          : [
-              "exec",
-              "-i",
-              ...(project.githubKey || project.githubEnv
-                ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"]
-                : []),
-              project.box,
-              "python3",
-              "-c",
-              bridge,
-              folder,
-            ],
-      );
+      const proc = agentId
+        ? standby || loginProcess()
+        : spawn("docker", [
+            "exec",
+            "-i",
+            ...(project.githubKey || project.githubEnv
+              ? ["-e", "GH_CONFIG_DIR=/dev/shm/aw-gh"]
+              : []),
+            project.box,
+            "python3",
+            "-c",
+            bridge,
+            folder,
+          ]);
       const send = (data) => {
         if (ws.readyState !== ws.OPEN) return;
         if (ws.bufferedAmount > 4194304) return ws.terminate();
@@ -62,31 +79,39 @@ export function terminals(server, session, authorize, connected) {
       };
       proc.stdout.on("data", send);
       let credential = "";
-      if (agentId)
-        proc.stderr.on(
-          "data",
-          (chunk) => (credential = (credential + chunk).slice(-65536)),
-        );
-      else proc.stderr.on("data", send);
-      proc.on("error", () => ws.close(1011, "Docker недоступен"));
-      proc.on("close", (code) => {
-        if (agentId && code === 0 && ws.readyState === ws.OPEN) {
+      if (agentId) {
+        // terminal.py emits the credential only after a successful login. Docker cleanup can lag.
+        proc.stderr.setEncoding("utf8");
+        proc.stderr.on("data", (chunk) => {
+          credential = (credential + chunk).slice(-65536);
+          if (!credential.endsWith("\n") || ws.readyState !== ws.OPEN) return;
+          const frame = credential.trimEnd().split("\n").at(-1);
+          if (!frame.startsWith("AW_AUTH:")) return;
           try {
-            const auth = JSON.parse(credential.trim().split("\n").at(-1));
+            const auth = JSON.parse(frame.slice(8));
+            credential = "";
             if (
               !auth?.tokens?.access_token &&
               !auth?.claudeAiOauth?.accessToken
             )
               throw Error();
             connected(project, auth);
-            return ws.close(1000, "Подключено");
+            ws.close(1000, "Подключено");
           } catch {
-            return ws.close(1011, "Не удалось сохранить вход");
+            ws.close(1011, "Не удалось сохранить вход");
           }
-        }
-        ws.close(code === 0 ? 1000 : 1011);
+        });
+      } else proc.stderr.on("data", send);
+      proc.on("error", () => ws.close(1011, "Docker недоступен"));
+      proc.on("close", (code) => {
+        if (ws.readyState === ws.OPEN)
+          ws.close(!agentId && code === 0 ? 1000 : 1011);
       });
       proc.stdin.on("error", () => ws.close(1011));
+      if (agentId) {
+        standby = undefined;
+        proc.stdin.write(project.type + "\n");
+      }
       ws.on("message", (raw) => {
         let event;
         try {

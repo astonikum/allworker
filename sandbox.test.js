@@ -11,7 +11,7 @@ import { docker } from "./worker.js";
 
 test(
   "sandbox handles chat, failover, corrections, checks, attachments and FIFO",
-  { skip: !process.env.AW_SANDBOX_TEST, timeout: 60000 },
+  { skip: !process.env.AW_SANDBOX_TEST, timeout: 90000 },
   async (t) => {
     const dir = mkdtempSync(tmpdir() + "/aw-");
     const proc = spawn(process.execPath, ["server.js"], {
@@ -94,7 +94,8 @@ test(
     await api("logout");
     await closed;
     await api("login", { username: "test-owner", password: "test" });
-    let seen = false,
+    let outages = 0,
+      seen = false,
       reviews = 0;
     const models = [],
       efforts = [];
@@ -138,6 +139,20 @@ test(
         return res.end();
       }
       const prompt = messages[1].content;
+      if (prompt.includes("Task: OUTAGE")) {
+        assert.equal(model, "precise");
+        assert.equal(reasoning_effort, "high");
+        if (!outages++) {
+          res.writeHead(503);
+          return res.end();
+        }
+        assert.match(prompt, /Resuming/);
+        return res.end(
+          JSON.stringify({
+            choices: [{ message: { content: "DONE: recovered" } }],
+          }),
+        );
+      }
       if (prompt.includes("Task: WAIT") && !prompt.includes("CORRECTED")) {
         seen = true;
         return;
@@ -288,6 +303,25 @@ test(
     );
     assert.match(changed.projects[0].jobs.at(-1).answer, /Файлы изменились/);
     assert.equal(reviews, 2);
+    await api("settings", { reviewer: "", test: "" });
+    await api("task", {
+      text: "OUTAGE",
+      agent: writer,
+      model: "precise",
+      effort: "high",
+    });
+    const waiting = await until((s) => s.projects[0].jobs.at(-1).retryAt);
+    const job = waiting.projects[0].jobs.at(-1);
+    assert.equal(job.status, "queued");
+    assert.ok(job.retryAt > Date.now());
+    const recovered = await until(
+      (s) => s.projects[0].jobs.at(-1).status === "done",
+    );
+    const final = recovered.projects[0].jobs.at(-1);
+    assert.equal(final.id, job.id);
+    assert.equal(final.answer, "recovered");
+    assert.equal(final.retryAt, undefined);
+    assert.equal(outages, 2);
   },
 );
 
@@ -350,5 +384,65 @@ test(
       assert.match(home, /^\/dev\/shm\//);
       await docker(["exec", p.box, "test", "!", "-e", home]);
     }
+  },
+);
+
+test(
+  "prewarmed sign-in forwards PTY output and keeps credentials private",
+  { skip: !process.env.AW_SANDBOX_TEST, timeout: 30000 },
+  async (t) => {
+    const { isolated } = await import("./worker.js");
+    const { terminals, prepareLogin } = await import("./terminal.js");
+    const before = isolated.length;
+    t.after(() => {
+      isolated.length = before;
+    });
+    isolated.push(
+      "sh",
+      "-ec",
+      `
+    mkdir /work/bin
+    cat > /work/bin/codex <<'STUB'
+#!/bin/sh
+echo READY
+read x
+test "$x" = "PROBE" || exit 1
+mkdir -p "$HOME/.codex"
+echo '{"tokens":{"access_token":"fake-only"}}' > "$HOME/.codex/auth.json"
+STUB
+    chmod +x /work/bin/codex
+    export PATH="/work/bin:/usr/bin:/bin"
+    exec "$@"`,
+      "sh",
+    );
+    let saved;
+    const server = createServer();
+    terminals(
+      server,
+      () => 1,
+      () => ({ type: "codex" }),
+      (_, auth) => (saved = auth.tokens.access_token),
+    );
+    server.listen(0, "127.0.0.1");
+    t.after(() => server.close());
+    await once(server, "listening");
+    prepareLogin();
+    const ws = new WebSocket(
+      "ws://127.0.0.1:" + server.address().port + "/terminal?agent=demo",
+    );
+    t.after(() => ws.terminate());
+    let all = "",
+      sent = false;
+    ws.on("message", (chunk) => {
+      all += chunk;
+      if (!sent && all.includes("READY")) {
+        sent = true;
+        ws.send(JSON.stringify("PROBE\r"));
+      }
+    });
+    const [code] = await once(ws, "close");
+    assert.equal(code, 1000);
+    assert.equal(saved, "fake-only");
+    assert.doesNotMatch(all, /fake-only|AW_AUTH/);
   },
 );

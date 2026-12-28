@@ -14,6 +14,17 @@ with tempfile.TemporaryDirectory(dir='/dev/shm') as home:
     auth.write_text(json.dumps(payload['auth']))
     if payload['type'] == 'claude':
         Path(home, '.claude.json').write_text('{"hasCompletedOnboarding":true}')
+    if payload.get('structured'):
+        schema = Path(home, 'result.schema.json')
+        schema.write_text(json.dumps({
+            'type': 'object', 'additionalProperties': False,
+            'properties': {
+                'status': {'type': 'string', 'enum': ['QUESTION', 'CONTINUE', 'DONE']},
+                'answer': {'type': 'string'},
+            },
+            'required': ['status', 'answer'],
+        }))
+        payload['args'][-1:-1] = ['--output-schema', str(schema)]
     with tempfile.TemporaryFile(dir=home) as prompt, tempfile.TemporaryFile(dir=home) as errors:
         prompt.write(payload['input'].encode())
         prompt.seek(0)

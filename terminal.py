@@ -61,4 +61,4 @@ if login:
         sys.exit(1)
     auth = Path.home() / ('.codex/auth.json' if login == 'codex' else '.claude/.credentials.json')
     # The login bridge sends the credential only on the private pipe to the controller.
-    print(json.dumps(json.loads(auth.read_text())), file=sys.stderr)
+    print("AW_AUTH:" + json.dumps(json.loads(auth.read_text())), file=sys.stderr, flush=True)

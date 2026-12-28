@@ -41,6 +41,9 @@ async function openTerminal(path, project = p, cli = null) {
   document.body.append(panel);
   const [interrupt, expand, hide, end] = panel.querySelectorAll("button");
   const viewport = panel.querySelector(".viewport");
+  const status = panel.querySelector("small");
+  const label = status.textContent;
+  status.textContent = cli ? "Запуск входа…" : "Подключение…";
   const term = new Terminal({
     disableStdin: true,
     cursorBlink: true,
@@ -79,10 +82,16 @@ async function openTerminal(path, project = p, cli = null) {
   });
   socket.onopen = () => {
     resize();
-    term.options.disableStdin = false;
     if (panel.open) term.focus();
   };
-  socket.onmessage = (e) => term.write(new Uint8Array(e.data));
+  socket.onmessage = (e) => {
+    if (term.options.disableStdin) {
+      status.textContent = label;
+      term.options.disableStdin = false;
+      if (panel.open) term.focus();
+    }
+    term.write(new Uint8Array(e.data));
+  };
   const observer = new ResizeObserver(() => {
     if (panel.open) fit.fit();
   });
@@ -108,6 +117,7 @@ async function openTerminal(path, project = p, cli = null) {
       return;
     }
     if (!panel.open) return dispose();
+    status.textContent = label;
     term.options.disableStdin = true;
     term.writeln(
       "\r\n" +
@@ -360,7 +370,10 @@ function popup(title, body, op = "", submit = "Сохранить") {
         side = "queue";
         if (innerWidth < 760) document.body.classList.remove("menu");
       }
-      if (op === "agent") view = "agents";
+      if (op === "agent") {
+        view = "agents";
+        if (b.type !== "api") api("prepareLogin").catch(() => {});
+      }
       if (op === "login") state = result.state;
       applyState(result.state);
       if (op === "github") {
@@ -430,14 +443,26 @@ function applyState(next) {
   render();
 }
 function render(force = true) {
-  const prev = p?.id;
+  const prev = p?.id || sessionStorage.getItem("project");
   p = state.projects.find((x) => x.id === prev) || state.projects[0];
   if (!p && view === "chat") view = "projects";
+  if (p) sessionStorage.setItem("project", p.id);
   current = p?.jobs.find(pending);
   if (mode === "correct" && current?.id !== correction?.id) {
     warn(Error("Задача изменилась. Выберите режим отправки заново."));
     mode = "expired";
   }
+  const scrolls = new Map(
+    [...document.querySelectorAll(".activity[open]")].map((el) => {
+      const list = el.querySelector("ol");
+      return [
+        el.dataset.job,
+        list.scrollHeight - list.scrollTop - list.clientHeight < 48
+          ? Infinity
+          : list.scrollTop,
+      ];
+    }),
+  );
   const draft = $("#draft"),
     text = draft?.value,
     focus = document.activeElement === draft;
@@ -452,6 +477,11 @@ function render(force = true) {
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
+    for (const el of document.querySelectorAll(".activity[open]")) {
+      const list = el.querySelector("ol");
+      const pos = scrolls.get(el.dataset.job);
+      list.scrollTop = Number.isFinite(pos) ? pos : list.scrollHeight;
+    }
     $("#draft").value = text || "";
     taskModel();
     if (focus) {
@@ -534,11 +564,21 @@ function effortPicker(el, a, model, selected) {
       .join("");
   el.value = levels.includes(value) ? value : "";
 }
-const choices = new Map();
+function choiceForProject() {
+  const saved = localStorage.getItem("choice:" + p.id);
+  if (saved) return JSON.parse(saved);
+  const last = p.jobs.at(-1);
+  if (last?.target)
+    return { agent: last.target, model: last.model, effort: last.effort };
+}
+function rememberChoice(choice) {
+  localStorage.setItem("choice:" + p.id, JSON.stringify(choice));
+  taskModel();
+}
 function taskModel() {
   const el = $("#model"),
     target = $("#target");
-  const choice = choices.get(p.id);
+  const choice = choiceForProject();
   const effort = $("#effort");
   if (mode === "correct") {
     el.disabled = true;
@@ -549,11 +589,17 @@ function taskModel() {
     el.innerHTML = `<option value="">${esc(current.usedModel || current.model || "Модель")}</option>`;
     return;
   }
-  if (choice && [...target.options].some((o) => o.value === choice.agent))
+  target.querySelector("option:disabled")?.remove();
+  if (choice?.agent) {
+    if (![...target.options].some((o) => o.value === choice.agent)) {
+      target.add(new Option("Недоступен", choice.agent));
+      target.lastElementChild.disabled = true;
+    }
     target.value = choice.agent;
+  }
   const a = agent(target.value);
   const options = a
-    ? modelList(a)
+    ? modelList({ ...a, models: [...(a.models || []), choice?.model] })
     : [...target.options]
         .slice(1)
         .map((o) => {
@@ -577,14 +623,16 @@ function taskModel() {
     el.value = choice.model;
   const single =
     target.options.length === 2 ? agent(target.options[1].value) : null;
-  effortPicker(
-    effort,
-    a || single,
-    el.value,
+  const selected =
     a && choice?.agent === a.id && choice.model === el.value
       ? choice.effort
-      : undefined,
-  );
+      : undefined;
+  effortPicker(effort, a || single, el.value, selected);
+  if (selected && effort.value !== selected) {
+    effort.parentElement.hidden = effort.disabled = false;
+    effort.add(new Option(selected + " · недоступен", selected, true, true));
+    effort.lastElementChild.disabled = true;
+  }
 }
 function defaultPicker(a) {
   return `<label>Модель по умолчанию<select id="default-model">${a.type === "api" ? "" : `<option value="">Авто${a.defaultModel ? " · " + esc(a.defaultModel) : ""}</option>`}${modelList(a)}<option data-manual value="">Другая модель…</option></select></label>
@@ -702,7 +750,11 @@ function eventBody(row) {
           : "<pre>" + esc(line) + "</pre>";
       })
       .join("");
-  return "<pre>" + esc(row.body.trimEnd()) + "</pre>";
+  const body = row.body.trimEnd();
+  const pre = "<pre>" + esc(body) + "</pre>";
+  if (body.length < 420 && body.split("\n", 7).length < 7) return pre;
+  const first = body.trimStart().split("\n", 1)[0].slice(0, 100);
+  return `<details class="output-text"><summary>${esc(first)}…</summary>${pre}</details>`;
 }
 function eventRow(row) {
   const symbol =
@@ -740,10 +792,10 @@ function appendRows(tail) {
   if (!el.open) return;
   const area = $(".feed");
   const bottom = area.scrollHeight - area.scrollTop - area.clientHeight < 60;
-  el.querySelector("ol").insertAdjacentHTML(
-    "beforeend",
-    rows.map(eventRow).join(""),
-  );
+  const ol = el.querySelector("ol");
+  const follow = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 48;
+  ol.insertAdjacentHTML("beforeend", rows.map(eventRow).join(""));
+  if (follow) ol.scrollTop = ol.scrollHeight;
   if (bottom && current?.id === job) area.scrollTop = area.scrollHeight;
 }
 document.addEventListener(
@@ -755,7 +807,10 @@ document.addEventListener(
     if (!el.open) return;
     const list = timeline.get(id) || [];
     const ol = el.querySelector("ol");
-    if (!ol.children.length) ol.innerHTML = list.map(eventRow).join("");
+    if (!ol.children.length) {
+      ol.innerHTML = list.map(eventRow).join("");
+      ol.scrollTop = ol.scrollHeight;
+    }
     const job = p.jobs.find((j) => j.id === id);
     if (!job || list.length >= job.count) return;
     try {
@@ -768,6 +823,24 @@ document.addEventListener(
   true,
 );
 
+function answer(j) {
+  if (j.status !== "failed" && !j.retryAt)
+    return formatted(j.answer) + media(j.answer);
+  const raw = j.answer.trim();
+  const reason = /exec runtime was replaced/i.test(raw)
+    ? "Среда выполнения Codex перезапустилась во время команды."
+    : /CLI недоступен/i.test(raw)
+      ? "Прервалась связь с CLI."
+      : raw.length > 240
+        ? "Агент прервал работу."
+        : raw;
+  return (
+    esc(reason) +
+    (reason !== raw
+      ? `<details class="diagnostic"><summary>Подробности</summary><pre>${esc(raw)}</pre></details>`
+      : "")
+  );
+}
 function message(j) {
   const a = agent(j.author || j.worker);
   return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
@@ -775,12 +848,12 @@ function message(j) {
    .filter((x) => x.startsWith("Корректировка"))
    .map((x) => '<div class="user">' + esc(x) + "</div>")
    .join("")}
- <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
+ <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${j.retryAt ? "Повтор в " + eventTime.format(j.retryAt) : statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
  ${j.usedModel || j.model || j.reviewer ? `<small class="meta">${esc([j.usedModel || j.model, j.usedEffort ?? j.effort].filter(Boolean).join(" · "))}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
- <div class="answer">${formatted(j.answer)}</div>
- ${media(j.answer)}${j.status === "question" ? button("correct", "reply", "Ответить") : ""}</section>`;
+ <div class="answer">${answer(j)}</div>
+ ${j.status === "question" ? button("correct", "reply", "Ответить") : ""}</section>`;
 }
 async function upload(file) {
   const project = p.id;
@@ -828,6 +901,9 @@ async function click(op, id) {
       if (draft) draft.value = "";
       break;
     case "agents":
+      api("prepareLogin").catch(() => {});
+      view = op;
+      break;
     case "projects":
       view = op;
       break;
@@ -877,6 +953,12 @@ async function click(op, id) {
     case "send": {
       if (sending || !draft.value.trim()) return;
       if (mode === "expired") throw Error("Выберите режим отправки");
+      if (
+        mode === "task" &&
+        ($("#target").selectedOptions[0]?.disabled ||
+          $("#effort").selectedOptions[0]?.disabled)
+      )
+        throw Error("Выберите доступного агента и уровень рассуждений");
       const text = draft.value;
       const project = p.id;
       sending = true;
@@ -1100,20 +1182,26 @@ document.onchange = (e) => {
   if (e.target.id === "effort") {
     const target = $("#target");
     const id = target.value || target.options[1].value;
-    choices.set(p.id, {
+    rememberChoice({
       agent: id,
-      model: $("#model").value || agent(id).model,
+      model:
+        $("#model").value || agent(id).model || agent(id).defaultModel || "",
       effort: e.target.value,
     });
-    taskModel();
   }
   if (e.target.id === "target" || e.target.id === "model") {
     const option = $("#model").selectedOptions[0];
     const model = e.target.id === "model" ? option.value : "";
     const id =
       $("#target").value || (model && option.parentElement.dataset.agent) || "";
-    choices.set(p.id, { agent: id, model });
-    taskModel();
+    const old = choiceForProject();
+    const catalog = agent(id)?.efforts;
+    const levels = (catalog?.[model] || catalog?.["*"])?.levels;
+    const effort =
+      model && old?.agent === id && levels?.includes(old.effort)
+        ? old.effort
+        : undefined;
+    rememberChoice({ agent: id, model, effort });
   }
   if (e.target.id === "file" && e.target.files[0])
     upload(e.target.files[0]).catch(warn);
@@ -1135,7 +1223,13 @@ modal.oncancel = (e) => {
 };
 async function poll() {
   try {
-    if (!document.hidden && !modal.open && !browser.open && !sending)
+    if (
+      !document.hidden &&
+      !modal.open &&
+      !browser.open &&
+      !$(".shell[open]") &&
+      !sending
+    )
       await sync();
   } catch (e) {
     if (!modal.open) warn(e);

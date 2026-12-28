@@ -43,7 +43,7 @@ export function usage(log, u) {
     );
 }
 
-export function cliEvents(type, log) {
+export function cliEvents(type, log, structured = false) {
   let answer = "",
     error = "",
     done = false;
@@ -109,6 +109,22 @@ export function cliEvents(type, log) {
       case "agent_message":
         if (finished && it.text) {
           answer = it.text;
+          if (structured) {
+            let result;
+            try {
+              result = JSON.parse(it.text);
+            } catch {
+              // Progress messages are plain text.
+            }
+            if (
+              ["DONE", "CONTINUE", "QUESTION"].includes(result?.status) &&
+              typeof result.answer === "string" &&
+              result.answer.trim()
+            ) {
+              answer = result.status + ": " + result.answer;
+              break;
+            }
+          }
           if (!/^(DONE|CONTINUE|QUESTION|APPROVE|REVISE):/i.test(answer))
             log("Сообщение", answer, "message");
         }
@@ -163,6 +179,8 @@ export function cliEvents(type, log) {
     result() {
       if (!done || !answer)
         throw Error(error || "Codex не вернул итоговый ответ");
+      if (structured && !/^(DONE|CONTINUE|QUESTION):\s*\S/.test(answer))
+        throw Error("Codex не указал статус задачи. Проверьте ход работы.");
       return answer;
     },
     get error() {

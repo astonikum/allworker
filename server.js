@@ -2,7 +2,7 @@ import { github, connectGithub } from "./github.js";
 import { scrub } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover, effortsFor, checkEffort } from "./providers.js";
-import { terminals } from "./terminal.js";
+import { terminals, prepareLogin } from "./terminal.js";
 import { icons } from "lucide";
 import http from "node:http";
 import { gzipSync } from "node:zlib";
@@ -23,6 +23,7 @@ import {
   pick,
   execute,
   settings,
+  retryDelay,
   ready,
   cliRun,
 } from "./worker.js";
@@ -104,7 +105,7 @@ const str = (v, max = 100) => {
 const stamp = () => Date.now();
 for (const p of projects)
   for (const j of p.jobs)
-    if (j.status === "running" || (j.status === "queued" && j.candidate)) {
+    if (j.status === "running") {
       delete j.candidate;
       j.status = "failed";
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
@@ -123,6 +124,7 @@ for (const a of agents)
 async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
+  delete j.retryAt;
   j.status = "running";
   j.answer = "";
   const reviewing = Boolean(j.candidate);
@@ -186,7 +188,8 @@ async function work(p, j, a) {
       } else {
         j.notes += "\nIndependent review: " + verdict.slice(0, 4000);
         j.answer = verdict;
-        j.status = j.attempts < 4 ? "queued" : "failed";
+        j.status =
+          j.attempts - (j.interruptions || 0) < 4 ? "queued" : "failed";
         j.preferred = j.author;
       }
       delete j.candidate;
@@ -241,7 +244,7 @@ async function work(p, j, a) {
       log("Требуется продолжение", result.slice(9).trim(), "message");
       j.notes += "\n" + result;
       j.answer = result;
-      j.status = j.attempts < 4 ? "queued" : "failed";
+      j.status = j.attempts - (j.interruptions || 0) < 4 ? "queued" : "failed";
     } else {
       const answer = result.replace(/^DONE:\s*/i, "");
       check(answer, "Пустой результат задачи");
@@ -270,14 +273,25 @@ async function work(p, j, a) {
           ? retry
           : reset || stamp() + 300000;
       log(a.name + " · лимит до " + new Date(a.until).toISOString());
-      if (reviewing) j.reviewLimits = (j.reviewLimits || 0) + 1;
-      j.status =
-        (reviewing ? j.reviewLimits : j.attempts) < 4 ? "queued" : "failed";
+      j.limits = (j.limits || 0) + 1;
+      if (!reviewing) j.interruptions = (j.interruptions || 0) + 1;
+      j.status = j.limits < 4 ? "queued" : "failed";
       j.answer = "Лимит провайдера";
     } else {
-      j.status = "failed";
-      j.answer = scrub(e.message, a, p);
-      log("Ошибка", j.answer, "error");
+      const delay = retryDelay(e, j.failures || 0);
+      const error = scrub(e.message, a, p);
+      log("Ошибка", error, "error");
+      j.answer = error;
+      if (delay) {
+        j.failures = (j.failures || 0) + 1;
+        if (!reviewing) {
+          j.interruptions = (j.interruptions || 0) + 1;
+          j.preferred = a.id;
+        }
+        j.retryAt = stamp() + delay;
+        j.status = "queued";
+        log("Повтор через " + delay / 1000 + " с");
+      } else j.status = "failed";
     }
   } finally {
     clearTimeout(checkpoint);
@@ -286,7 +300,7 @@ async function work(p, j, a) {
       delete j.candidate;
     }
     active.delete(p.id);
-    if (a.type === "codex" && !ctrl.signal.aborted) {
+    if (a.type === "codex" && !ctrl.signal.aborted && !j.retryAt) {
       refreshCodex(a);
     }
     save();
@@ -301,7 +315,7 @@ function tick() {
   for (const p of projects) {
     if (active.has(p.id) || resetting.has(p.id)) continue;
     const j = p.jobs.find((j) => ["queued", "question"].includes(j.status));
-    if (j?.status !== "queued") continue;
+    if (j?.status !== "queued" || j.retryAt > stamp()) continue;
     const a = pick(agents, j, busy);
     if (a) {
       delete j.preferred;
@@ -499,7 +513,7 @@ async function action(b) {
     return;
   }
   if (b.op === "task") {
-    check(!b.agent || (a && ready(a)), "Подключите агента");
+    check(!b.agent || (a?.enabled && ready(a)), "Подключите и включите агента");
     check(!b.model || a, "Выберите исполнителя для этой модели");
     const model = b.model ? str(b.model, 160) : a?.model || a?.defaultModel;
     const effort = checkEffort(
@@ -605,11 +619,16 @@ async function action(b) {
     if (running) j.preferred = j.author;
     delete j.candidate;
     delete j.verdict;
-    j.reviewLimits = 0;
+    delete j.retryAt;
+    j.limits = j.failures = j.interruptions = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
     if (running) await reset(p, j);
+    return;
+  }
+  if (b.op === "retry" && j.status === "queued" && j.retryAt) {
+    delete j.retryAt;
     return;
   }
   if (b.op === "retry" && ["failed", "cancelled"].includes(j.status)) {
@@ -621,7 +640,8 @@ async function action(b) {
     await reset(p, j);
     delete j.candidate;
     delete j.verdict;
-    j.reviewLimits = 0;
+    delete j.retryAt;
+    j.limits = j.failures = j.interruptions = 0;
     j.status = "queued";
     j.attempts = 0;
     j.answer = "";
@@ -633,6 +653,7 @@ async function action(b) {
   ) {
     const running = j.status === "running";
     j.activity?.push({ at: stamp(), title: "Остановлено пользователем" });
+    delete j.retryAt;
     j.status = "cancelled";
     delete j.candidate;
     if (running) await reset(p, j);
@@ -773,6 +794,10 @@ async function handle(req, res) {
       revoke(id);
       persist();
       setCookie(res, "");
+      return res.end("{}");
+    }
+    if (b.op === "prepareLogin") {
+      if (agents.some((a) => a.type !== "api")) prepareLogin();
       return res.end("{}");
     }
     const value = await action(b);
