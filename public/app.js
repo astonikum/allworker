@@ -10,8 +10,39 @@ const esc = (v) =>
     .replaceAll('"', "&quot;");
 const icon = (name) =>
   `<svg class="lucide lucide-${name}" viewBox="0 0 24 24" aria-hidden="true">${glyphs[name] || ""}</svg>`;
-const button = (op, i, t = "", label = t, id = "") =>
-  `<button type="button" data-op="${op}" data-id="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}">${i ? icon(i) : ""}${esc(t)}</button>`;
+const button = (op, i, t = "", label = t, id = "", count) =>
+  `<button type="button" data-op="${op}" data-id="${esc(id)}" aria-label="${esc(label)}" title="${esc(label)}">${i ? icon(i) : ""}${esc(t)}${count == null ? "" : counter(count)}</button>`;
+const counter = (n) => `<span class="count">${esc(n)}</span>`;
+const fact = (symbol, label, value) =>
+  value
+    ? `<span class="fact" title="${esc(label)}">${icon(symbol)}<span class="sr">${esc(label)}</span><span>${esc(value)}</span></span>`
+    : "";
+const modelFacts = (model, effort) =>
+  fact("cpu", "Модель", model) + fact("brain", "Уровень рассуждений", effort);
+
+const systemDark = matchMedia("(prefers-color-scheme: dark)");
+function themeButton() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  return button(
+    "theme",
+    dark ? "sun" : "moon",
+    "",
+    dark ? "Светлая тема" : "Тёмная тема",
+  );
+}
+function applyTheme() {
+  document.documentElement.dataset.theme =
+    localStorage.getItem("theme") || (systemDark.matches ? "dark" : "light");
+  document.querySelectorAll('[data-op="theme"]').forEach((el) => {
+    el.outerHTML = themeButton();
+  });
+}
+systemDark.addEventListener("change", applyTheme);
+window.addEventListener("storage", (e) => {
+  if (e.key === "theme" || !e.key) applyTheme();
+});
+applyTheme();
+
 const brand =
   '<strong class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M1 22 11 4h7L5 28zm8 6L22 4l4 7-9 17zm12 0 7-13 4 7-3 6z"/></svg>Allworker</strong>';
 const bot = (t) =>
@@ -23,6 +54,14 @@ const statuses = {
   question: "Нужен ответ",
   failed: "Ошибка",
   cancelled: "Остановлена",
+};
+const statusIcon = {
+  done: "circle-check",
+  running: "loader",
+  failed: "circle-alert",
+  question: "circle-help",
+  cancelled: "circle-stop",
+  queued: "clock",
 };
 const consoleButton = (path = ".") =>
   button("terminal", "terminal", "Консоль", "Консоль", path);
@@ -186,9 +225,9 @@ async function renderGit() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const { history, branch, changes } = gitData;
   browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", p.githubLogin ? "@" + p.githubLogin : "GitHub", "GitHub")}</header>
- <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${icon("git-branch")}${esc(branch)}</div>
- <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения " + changes.length)}${button("history", "history", "История")}</div>
- ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<small>${sha.slice(0, 7)} · ${esc(author)} · ${esc(date)}</small></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code>${esc(f.name)}</button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
+ <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${fact("git-branch", "Ветка", branch)}</div>
+ <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения", "Изменения", "", changes.length)}${button("history", "history", "История")}</div>
+ ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<span class="facts commit"><code>${esc(sha.slice(0, 7))}</code>${fact("user", "Автор", author)}${fact("calendar", "Дата", date)}</span></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code><span>${esc(f.name)}</span></button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
   $("#repo").onchange = (e) => openGit(e.target.value).catch(warn);
   browser
     .querySelector("[data-op=" + (historyTab ? "history" : "changes") + "]")
@@ -233,10 +272,6 @@ async function explore(path) {
 function paint() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const parts = folder.split("/");
-  const dateFormat = new Intl.DateTimeFormat("ru", {
-    dateStyle: "short",
-    timeStyle: "short",
-  });
   const sorted = files
     .slice()
     .sort(
@@ -269,10 +304,10 @@ function paint() {
            : /\.(ts|tsx|js|json|css|py|html)$/.test(name)
              ? "file-code"
              : "file-text";
-       return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${dateFormat.format(modified)}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
+       return `<button class="row" data-op="${isDir ? "dir" : "file"}" data-id="${esc(folder + "/" + name)}"><span>${icon(type)}<span>${esc(name)}</span></span><small>${dateTime(modified)}</small><small>${isDir ? "" : size < 1024 ? size + " Б" : size < 1048576 ? Math.ceil(size / 1024) + " КБ" : (size / 1048576).toFixed(1) + " МБ"}</small></button>`;
      })
      .join("") || "<p>Папка пуста</p>"
- }</div><footer>Всего ${files.length}</footer>`;
+ }</div><footer>Всего${counter(files.length)}</footer>`;
 }
 
 let correction,
@@ -291,7 +326,7 @@ let correction,
 function warn(e) {
   let el = $("[role=alert]");
   (modal.open ? modal : browser.open ? browser : document.body).append(el);
-  el.textContent = e.message;
+  el.innerHTML = eventTitle(e.message);
   el.hidden = false;
   clearTimeout(timer);
   timer = setTimeout(() => (el.hidden = true), 5500);
@@ -344,7 +379,7 @@ async function api(op, b = {}, withState = false) {
 }
 function popup(title, body, op = "", submit = "Сохранить") {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
-  modal.innerHTML = `<form><header><h2>${title}</h2>${button("close", "x", "", "Закрыть")}</header>${body}${op ? `<button class="primary">${submit}</button>` : ""}</form>`;
+  modal.innerHTML = `<form><header><h2>${title}</h2>${op === "login" ? themeButton() : button("close", "x", "", "Закрыть")}</header>${body}${op ? `<button class="primary">${submit}</button>` : ""}</form>`;
   modal.showModal();
   modal.querySelector("form").onsubmit = async (e) => {
     e.preventDefault();
@@ -381,7 +416,7 @@ function popup(title, body, op = "", submit = "Сохранить") {
         if (browser.open)
           browser.querySelector('[data-op="github"]').lastChild.textContent =
             "@" + p.githubLogin;
-        warn({ message: "GitHub подключён · @" + p.githubLogin });
+        warn({ message: "GitHub подключён" });
       }
     } catch (e) {
       warn(e);
@@ -473,7 +508,7 @@ function render(force = true) {
  ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
  <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
  ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
- <footer>${icon("hard-drive")}<span>Личный сервер</span>${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
+ <footer>${icon("hard-drive")}<span>Личный сервер</span>${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
@@ -491,6 +526,14 @@ function render(force = true) {
     $(".feed").scrollTop = bottom < 60 || force ? $(".feed").scrollHeight : top;
   }
 }
+const calendar = new Intl.DateTimeFormat("ru", {
+  day: "numeric",
+  month: "short",
+});
+function dateTime(ms) {
+  if (!Number.isFinite(new Date(ms).getTime())) return "Неизвестно";
+  return `<time class="stamp" datetime="${new Date(ms).toISOString()}"><span>${calendar.format(ms)}</span><b>${eventTime.format(ms)}</b></time>`;
+}
 function limits(a) {
   const q = a.quota;
   if (!q?.windows.length)
@@ -498,55 +541,53 @@ function limits(a) {
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
-    seven_day_opus: "7 дней · Opus",
-    seven_day_sonnet: "7 дней · Sonnet",
+    seven_day_opus: "Opus",
+    seven_day_sonnet: "Sonnet",
     tokens: "Токены",
     requests: "Запросы",
     "project-tokens": "Токены проекта",
   };
-  const date = (ms) =>
-    new Date(ms).toLocaleString("ru", {
-      day: "numeric",
-      month: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  const source = q.model || a.name;
   return `<div class="limits">${q.windows
     .map((w) => {
       const duration =
         w.minutes === 300
           ? "5 часов"
-          : w.minutes === 10080
+          : w.minutes === 10080 || w.unit.startsWith("seven_day_")
             ? "7 дней"
             : w.minutes
               ? w.minutes + " мин"
               : "";
-      const title = [labels[w.unit] || w.unit, duration]
-        .filter(Boolean)
-        .join(" · ");
+      const title =
+        w.unit === "codex" && duration ? "" : labels[w.unit] || w.unit;
       const percent =
         w.used ?? (w.limit ? (100 * w.remaining) / w.limit : null);
+      const label = w.remaining != null ? "Осталось" : "Использовано";
       const amount =
         w.remaining != null
-          ? "Осталось " +
-            w.remaining.toLocaleString("ru") +
-            (w.limit != null ? " из " + w.limit.toLocaleString("ru") : "")
+          ? w.remaining.toLocaleString("ru")
           : w.used != null
-            ? "Использовано " +
-              w.used.toLocaleString("ru", { maximumFractionDigits: 8 }) +
-              "%"
+            ? w.used.toLocaleString("ru", { maximumFractionDigits: 8 }) + "%"
             : {
                 allowed: "Доступно",
                 allowed_warning: "Близко к лимиту",
                 rejected: "Лимит исчерпан",
               }[w.status] || "Нет данных";
-      return `<div><span>${esc(title)}</span><b>${esc(amount)}</b>${Number.isFinite(percent) ? `<progress max="100" value="${Math.max(0, Math.min(100, percent))}" aria-label="${w.remaining != null ? "Осталось" : "Использовано"}"></progress>` : ""}<small>${w.reset ? (w.reset < Date.now() ? "Окно завершилось · " : "Сброс · ") + date(w.reset) : "Время сброса неизвестно"}</small></div>`;
+      return `<div>
+      <div class="metric"><b>${esc(title || duration)}</b>${title && duration ? fact("clock", "Период", duration) : ""}</div>
+      <div class="metric"><span>${w.remaining != null || w.used != null ? label : "Статус"}</span><strong>${esc(amount)}</strong></div>
+      ${Number.isFinite(percent) ? `<progress max="100" value="${Math.max(0, Math.min(100, percent))}" aria-label="${label}"></progress>` : ""}
+      ${w.limit != null ? `<div class="metric"><span>Лимит</span><b>${w.limit.toLocaleString("ru")}</b></div>` : ""}
+      <div class="metric"><span>${w.reset && w.reset < Date.now() ? "Окно завершилось" : "Сброс"}</span>${w.reset ? dateTime(w.reset) : "Неизвестно"}</div>
+    </div>`;
     })
     .join(
       "",
-    )}</div><small>${esc(source)} · ${a.quotaError ? "нет связи, последний замер" : "замер"} ${date(q.at)}</small>`;
+    )}</div><div class="facts measured">${fact("cpu", "Источник", q.model)}${a.quotaError ? '<b class="failed">Нет связи</b>' : ""}<span>Последний замер</span>${dateTime(q.at)}</div>`;
+}
+function autoOption(value) {
+  return value
+    ? `<optgroup label="Авто"><option value="">${esc(value)}</option></optgroup>`
+    : '<option value="">Авто</option>';
 }
 function modelList(a) {
   return [...new Set([a.model, ...(a.models || [])].filter(Boolean))]
@@ -554,6 +595,7 @@ function modelList(a) {
     .join("");
 }
 function effortPicker(el, a, model, selected) {
+  el.removeAttribute("aria-invalid");
   const base = a?.model || a?.defaultModel;
   const catalog = a?.efforts;
   const info = catalog?.[model || base] || catalog?.["*"];
@@ -561,11 +603,12 @@ function effortPicker(el, a, model, selected) {
   const value = selected ?? (!model || model === base ? a?.effort : "");
   el.parentElement.hidden = el.disabled = !levels.length;
   el.innerHTML =
-    `<option value="">Авто${info?.default ? " · " + esc(info.default) : ""}</option>` +
+    autoOption(info?.default) +
     levels
       .map((level) => `<option value="${esc(level)}">${esc(level)}</option>`)
       .join("");
   el.value = levels.includes(value) ? value : "";
+  el.title = "Уровень рассуждений";
 }
 function choiceForProject() {
   const saved = localStorage.getItem("choice:" + p.id);
@@ -615,9 +658,11 @@ function taskModel() {
   el.innerHTML =
     (a?.model
       ? ""
-      : `<option value="">${esc(a?.defaultModel ? "Авто · " + a.defaultModel : "Модель")}</option>`) +
-    options;
+      : a?.defaultModel
+        ? autoOption(a.defaultModel)
+        : `<option value="">Модель</option>`) + options;
   el.disabled = !options;
+  el.title = "Модель задачи";
   if (
     choice?.model &&
     choice.agent === a?.id &&
@@ -633,12 +678,14 @@ function taskModel() {
   effortPicker(effort, a || single, el.value, selected);
   if (selected && effort.value !== selected) {
     effort.parentElement.hidden = effort.disabled = false;
-    effort.add(new Option(selected + " · недоступен", selected, true, true));
+    effort.add(new Option(selected, selected, true, true));
     effort.lastElementChild.disabled = true;
+    effort.parentElement.title = "Уровень недоступен";
+    effort.setAttribute("aria-invalid", "true");
   }
 }
 function defaultPicker(a) {
-  return `<label>Модель по умолчанию<select id="default-model">${a.type === "api" ? "" : `<option value="">Авто${a.defaultModel ? " · " + esc(a.defaultModel) : ""}</option>`}${modelList(a)}<option data-manual value="">Другая модель…</option></select></label>
+  return `<label>Модель по умолчанию<select id="default-model">${a.type === "api" ? "" : autoOption(a.defaultModel)}${modelList(a)}<option data-manual value="">Другая модель…</option></select></label>
   <input name="model" aria-label="ID модели" hidden value="${esc(a.model)}" placeholder="ID модели">
   <label hidden>Уровень рассуждений<select name="effort"></select></label>`;
 }
@@ -674,14 +721,48 @@ function configure(a) {
 function listing() {
   const agents = view === "agents",
     list = agents ? state.agents : state.projects;
-  return `<article>${!list.length ? `<h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2>` : ""}${list
+  if (!list.length)
+    return `<article><h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2></article>`;
+  return `<article>${list
     .map((a) => {
+      if (!agents) {
+        const tasks = a.jobs.filter(pending);
+        return `<section class="line project">${icon("box")}${button("open", "", a.name, a.name, a.id)}<div class="grow"></div>${[
+          "running",
+          "question",
+          "queued",
+        ]
+          .map((status) => {
+            const n = tasks.filter((j) => j.status === status).length;
+            return n
+              ? `<span class="${status}">${statuses[status]}${counter(n)}</span>`
+              : "";
+          })
+          .join("")}</section>`;
+      }
       const job = state.projects.find((x) =>
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
-      return agents
-        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc([a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort].filter(Boolean).join(" · "))}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
-        : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
+      const limited = a.until > Date.now();
+      const status = !a.connected
+        ? "Нет подключения"
+        : !a.enabled
+          ? "Отключён"
+          : job
+            ? "В работе"
+            : limited
+              ? "Лимит исчерпан"
+              : "Свободен";
+      return `<section class="connection"><div class="line">${bot(a.type)}
+      <b>${esc(a.name)}</b><div class="grow"></div>
+      ${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}
+      ${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}
+      ${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}
+    </div>
+    <div class="facts">${modelFacts(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort)}
+      <span class="availability ${job ? "running" : status === "Свободен" ? "done" : ""}">${status}</span>
+      ${job ? fact("box", "Проект", job.name) : limited && !a.quota?.windows.some((w) => w.reset === a.until) ? dateTime(a.until) : ""}
+    </div>${limits(a)}</section>`;
     })
     .join("")}</article>`;
 }
@@ -699,13 +780,13 @@ function chat() {
    .join(
      "",
    )}</select></label><select id="model" aria-label="Модель задачи"></select><label class="picker reasoning" hidden title="Уровень рассуждений">${icon("brain")}<select id="effort" aria-label="Уровень рассуждений"></select></label><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
- <aside><div class="tabs">${button("queue", "list-todo", "Задачи " + list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
+ <aside><div class="tabs">${button("queue", "list-todo", "Задачи", "Задачи", "", list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
  ${
    ["running", "question", "queued", "failed", "done", "cancelled"]
      .map((s) => {
        const items = p.jobs.filter((j) => j.status === s);
        return items.length
-         ? `<h3>${statuses[s]} <span>${items.length}</span></h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon({ done: "circle-check", running: "loader", failed: "circle-alert", question: "circle-help", cancelled: "circle-stop" }[s] || "circle")}<span>${esc(j.text.slice(0, 95))}<small>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</small></span></button>`).join("")}`
+         ? `<h3>${statuses[s]}${counter(items.length)}</h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon(statusIcon[s])}<span>${esc(j.text.slice(0, 95))}<small>${jobAgent(j)}</small></span></button>`).join("")}`
          : "";
      })
      .join("") || "<p>Задач пока нет</p>"
@@ -743,13 +824,32 @@ function eventBody(row) {
   if (!row.body) return "";
   if (row.kind === "message")
     return '<div class="comment">' + formatted(row.body) + "</div>";
-  if (row.kind === "file")
+  if (row.kind === "file" || row.kind === "plan")
     return row.body
       .split("\n")
       .map((line) => {
-        const file = line.match(/^[+~] (?:\/work\/|\.\/)?([^/].*)$/);
-        return file
-          ? button("file", "file-code", line, line, "./" + file[1])
+        const file = line.match(/^([+~−]) (.+)$/);
+        if (row.kind === "file" && file) {
+          const path = file[2].replace(/^(?:\/work\/|\.\/)/, "");
+          if (file[1] !== "−" && !path.startsWith("/"))
+            return button(
+              "file",
+              file[1] === "+" ? "file-plus" : "file-pen",
+              path,
+              file[1] === "+" ? "Добавлен" : "Изменён",
+              "./" + path,
+            );
+          return file[1] === "−"
+            ? fact("file-minus", "Удалён", file[2])
+            : fact("file-code", "Файл", file[2]);
+        }
+        const step = line.match(/^([✓○]) (.+)$/);
+        return step
+          ? fact(
+              step[1] === "✓" ? "circle-check" : "circle",
+              step[1] === "✓" ? "Готово" : "В плане",
+              step[2],
+            )
           : "<pre>" + esc(line) + "</pre>";
       })
       .join("");
@@ -758,6 +858,36 @@ function eventBody(row) {
   if (body.length < 420 && body.split("\n", 7).length < 7) return pre;
   const first = body.trimStart().split("\n", 1)[0].slice(0, 100);
   return `<details class="output-text"><summary>${esc(first)}…</summary>${pre}</details>`;
+}
+// Historical activity titles contain display fields. Leave commands and messages intact.
+function eventTitle(title) {
+  if (!title) return "";
+  const parts = title.split(" · ");
+  const modelIndex = parts[0] === "Ревью" ? 2 : 1;
+  const retry = title.match(/^Повтор через (\d+(?:\.\d+)?) с$/);
+  if (retry) return `<span>Повтор через${counter(retry[1] + " с")}</span>`;
+  if (parts.length === 1) return esc(title);
+  return `<span class="facts">${parts
+    .map((part, i) => {
+      const field = part.match(/^(код|попытка) (.+)$/i);
+      if (field) return `<span>${esc(field[1])}${counter(field[2])}</span>`;
+      const tokens = part.match(/^(\d+) (входящих|исходящих)$/);
+      if (tokens)
+        return fact(
+          tokens[2] === "входящих" ? "arrow-down" : "arrow-up",
+          tokens[2],
+          tokens[1],
+        );
+      if (
+        part.startsWith("лимит до ") &&
+        Number.isFinite(Date.parse(part.slice(9)))
+      )
+        return `<span>Лимит</span>${dateTime(Date.parse(part.slice(9)))}`;
+      if (parts.at(-1).startsWith("попытка ") && i >= modelIndex)
+        return i === modelIndex ? modelFacts(part) : modelFacts("", part);
+      return `<span>${esc(part)}</span>`;
+    })
+    .join("")}</span>`;
 }
 function eventRow(row) {
   const symbol =
@@ -771,16 +901,18 @@ function eventRow(row) {
       plan: "list-todo",
       search: "search",
     }[row.kind] || "circle";
-  return `<li class="${esc(row.kind || "step")}">${icon(symbol)}<div><div class="event-title">${esc(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
+  return `<li class="${esc(row.kind || "step")}${row.title === "Корректировка" ? " edit" : ""}">${icon(symbol)}<div><div class="event-title">${eventTitle(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
 }
 function activity(j) {
-  if (j.count == null)
-    return j.events.length
-      ? `<details><summary>Ход работы · ${j.events.length}</summary>${esc(j.events.join("\n"))}</details>`
+  if (j.count == null) {
+    const events = j.events.filter((e) => !e.startsWith("Корректировка"));
+    return events.length
+      ? `<details><summary>Ход работы${counter(events.length)}</summary>${events.map(eventTitle).join("\n")}</details>`
       : "";
+  }
   const open = expanded.get(j.id) ?? j.status === "running";
   const rows = timeline.get(j.id) || [];
-  return `<details data-job="${j.id}" class="activity" ${open ? "open" : ""}><summary>Ход работы · <span>${Math.max(j.count, rows.length)}</span></summary><ol aria-live="polite">${open ? rows.map(eventRow).join("") : ""}</ol></details>`;
+  return `<details data-job="${j.id}" class="activity" ${open ? "open" : ""}><summary>Ход работы${counter(Math.max(j.count, rows.length))}</summary><ol aria-live="polite">${open ? rows.map(eventRow).join("") : ""}</ol></details>`;
 }
 function appendRows(tail) {
   if (!tail) return;
@@ -844,21 +976,29 @@ function answer(j) {
         ? "Агент прервал работу."
         : raw;
   return (
-    esc(reason) +
+    eventTitle(reason) +
     (reason !== raw
       ? `<details class="diagnostic"><summary>Подробности</summary><pre>${esc(raw)}</pre></details>`
       : "")
   );
 }
+function jobAgent(j) {
+  return j.reviewing
+    ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name || "Ревью")
+    : esc(j.agent || agent(j.target)?.name || "Авто");
+}
 function message(j) {
-  const a = agent(j.author || j.worker);
+  const a = agent(j.reviewing ? j.reviewer : j.author || j.worker);
   return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
  ${j.events
    .filter((x) => x.startsWith("Корректировка"))
-   .map((x) => '<div class="user">' + esc(x) + "</div>")
+   .map((x) => {
+     const text = x.replace(/^Корректировка(?: · |: )/, "");
+     return `<div class="user correction" role="group" aria-label="Корректировка">${icon("corner-up-left")}<div>${esc(text)}${media(text)}</div></div>`;
+   })
    .join("")}
- <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${j.retryAt ? "Повтор в " + eventTime.format(j.retryAt) : statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
- ${j.usedModel || j.model || j.reviewer ? `<small class="meta">${esc([j.usedModel || j.model, j.usedEffort ?? j.effort].filter(Boolean).join(" · "))}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
+ <header>${bot((a || agent(j.target))?.type)}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
+ <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
  <div class="answer">${answer(j)}</div>
@@ -888,6 +1028,13 @@ async function click(op, id) {
   )
     throw Error("Сначала завершите запись");
   switch (op) {
+    case "theme":
+      localStorage.setItem(
+        "theme",
+        document.documentElement.dataset.theme === "dark" ? "light" : "dark",
+      );
+      applyTheme();
+      return;
     case "menu":
       document.body.classList.toggle("menu");
       return;
@@ -1035,8 +1182,8 @@ async function click(op, id) {
 
       return;
     }
-    case "settings":
-      return popup(
+    case "settings": {
+      popup(
         "Правила проекта",
         `<label>Постоянные инструкции<textarea name="rules" rows="6">${esc(p.rules)}</textarea></label>` +
           field(
@@ -1046,13 +1193,23 @@ async function click(op, id) {
             "text",
             false,
           ) +
-          `<label>Рецензент<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled && a.connected !== false ? "" : "disabled"}>${esc(a.name)} · ${esc(a.model || a.type)}</option>`).join("")}</select></label><p class="hint">Рецензент увидит изменённые файлы и расходует квоту.</p>`,
+          `<label>Рецензент<select name="reviewer"><option value="">Без ревью</option>${state.agents.map((a) => `<option value="${a.id}" ${a.id === p.reviewer ? "selected" : ""} ${a.enabled && a.connected !== false ? "" : "disabled"}>${esc(a.name)}</option>`).join("")}</select></label><div class="facts" id="review-model"></div><p class="hint">Рецензент увидит изменённые файлы и расходует квоту.</p>`,
         "settings",
       );
+      const reviewer = modal.querySelector("[name=reviewer]");
+      reviewer.onchange = () => {
+        const a = agent(reviewer.value);
+        $("#review-model").innerHTML = a
+          ? modelFacts(a.model || a.defaultModel || a.type, a.effort)
+          : "";
+      };
+      return reviewer.onchange();
+    }
     case "github": {
       popup(
-        p.githubLogin ? "GitHub · @" + esc(p.githubLogin) : "GitHub",
-        `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен всем агентам проекта.</p>` +
+        "GitHub",
+        (p.githubLogin ? fact("user", "Аккаунт", "@" + p.githubLogin) : "") +
+          `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен всем агентам проекта.</p>` +
           (state.githubEnvAvailable
             ? '<label>Источник<select name="source"><option value="env">GITHUB_TOKEN сервера</option><option value="manual">Ввести вручную</option></select></label>'
             : "") +
