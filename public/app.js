@@ -283,11 +283,39 @@ function warn(e) {
   timer = setTimeout(() => (el.hidden = true), 5500);
 }
 async function api(op, b = {}, withState = false) {
-  const r = await fetch("/api", {
+  const request = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ project: p?.id, op, ...b, withState }),
-  });
+  };
+  const read = [
+    "state",
+    "files",
+    "file",
+    "repos",
+    "git",
+    "diff",
+    "screen",
+  ].includes(op);
+  let r;
+  try {
+    r = await fetch("/api", {
+      ...request,
+      signal: op === "state" ? AbortSignal.timeout(4500) : undefined,
+    });
+  } catch {
+    // Replaying a write could enqueue another task or create a second project.
+    if (!read)
+      throw Error("Связь прервалась. Проверьте результат перед повтором.");
+    try {
+      r = await fetch("/api", {
+        ...request,
+        signal: AbortSignal.timeout(op === "state" ? 8000 : 45000),
+      });
+    } catch {
+      throw Error("Нет связи с сервером");
+    }
+  }
   if (r.status === 401) {
     browser.close();
     login((await r.json()).named);

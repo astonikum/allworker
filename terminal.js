@@ -21,6 +21,7 @@ export function terminals(server, authorize, connected) {
       folder.split("/").includes("..") ||
       folder.length > 4096
     ) {
+      socket.on("error", () => socket.destroy());
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }

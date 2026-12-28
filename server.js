@@ -4,7 +4,7 @@ import { terminals } from "./terminal.js";
 import { icons } from "lucide";
 import http from "node:http";
 import { gzipSync } from "node:zlib";
-import https from "node:https";
+import http2 from "node:http2";
 import { storage } from "./storage.js";
 import {
   randomUUID,
@@ -574,7 +574,7 @@ const staticFiles = new Map(
   }),
 );
 function origin(req) {
-  const host = req.headers.host;
+  const host = req.headers[":authority"] ?? req.headers.host;
   if (
     !process.env.AW_ORIGIN &&
     ["localhost:" + port, "127.0.0.1:" + port].includes(host)
@@ -685,6 +685,7 @@ async function handle(req, res) {
       ),
     );
   } catch (e) {
+    if (res.destroyed || res.writableEnded) return;
     res.statusCode = 400;
     res.end(JSON.stringify({ error: e.message.slice(-1200) }));
   }
@@ -697,8 +698,10 @@ const tlsOptions = () => ({
 if (tlsDir && (!process.env.AW_ORIGIN || !account))
   throw Error("Задайте AW_ORIGIN и AW_ACCOUNT_FILE для HTTPS");
 const server = tlsDir
-  ? https.createServer(tlsOptions(), handle)
+  ? http2.createSecureServer({ ...tlsOptions(), allowHTTP1: true }, handle)
   : http.createServer(handle);
+server.keepAliveTimeout = 90000;
+if (tlsDir) server.setTimeout(90000);
 if (tlsDir)
   setInterval(() => {
     try {
