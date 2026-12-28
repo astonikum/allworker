@@ -315,6 +315,7 @@ h3 {
   background: var(--tint);
 }
 .input {
+  container-type: inline-size;
   border: 1px solid #d5d7e1;
   border-radius: 18px;
   padding: 12px;
@@ -336,6 +337,17 @@ textarea {
 .picker {
   gap: 4px;
   font-size: 13px;
+}
+.picker[hidden] {
+  display: none;
+}
+.input footer {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.reasoning svg {
+  width: 16px;
+  color: var(--muted);
 }
 .picker select {
   background: white;
@@ -493,6 +505,9 @@ dialog:has([name="password"]) button[type="button"] {
   main > header {
     padding: 0 10px;
     gap: 2px;
+  }
+  main > header [data-op="git"] {
+    white-space: nowrap;
   }
   h1 {
     font-size: 18px;
@@ -968,14 +983,28 @@ dialog [role="alert"] {
   .meta {
     margin-left: 0;
   }
-  .input footer {
-    flex-wrap: wrap;
-  }
   #model {
     max-width: min(154px, 40vw);
   }
   .picker select {
     max-width: 88px;
+  }
+}
+@container (max-width: 485px) {
+  .input footer:has(.reasoning:not([hidden])) {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+  }
+  .input footer:has(.reasoning:not([hidden])) [data-op="upload"] {
+    grid-row: 2;
+  }
+  .input footer:has(.reasoning:not([hidden])) #model {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .reasoning {
+    grid-column: span 2;
+    justify-self: end;
   }
 }
 @media (max-width: 600px) {

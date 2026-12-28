@@ -5,14 +5,16 @@ import { WebSocketServer } from "ws";
 
 const bridge = readFileSync("terminal.py", "utf8");
 
-export function terminals(server, authorize, connected) {
+export function terminals(server, session, authorize, connected) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 262144 });
   server.on("upgrade", (req, socket, head) => {
     if (!req.url.startsWith("/terminal?")) return socket.destroy();
     const url = new URL(req.url, "http://localhost");
     const folder = url.searchParams.get("folder") ?? ".";
     const agentId = url.searchParams.get("agent");
-    const project = authorize(req, url.searchParams.get("project"), agentId);
+    const id = session(req);
+    const project =
+      id && authorize(req, url.searchParams.get("project"), agentId);
     if (
       !project ||
       url.pathname !== "/terminal" ||
@@ -26,6 +28,7 @@ export function terminals(server, authorize, connected) {
       return;
     }
     sockets.handleUpgrade(req, socket, head, (ws) => {
+      ws.session = id;
       const proc = spawn(
         "docker",
         agentId
@@ -111,7 +114,8 @@ export function terminals(server, authorize, connected) {
       });
     });
   });
-  return () => {
-    for (const socket of sockets.clients) socket.terminate();
+  return (id) => {
+    for (const socket of sockets.clients)
+      if (socket.session === id) socket.terminate();
   };
 }

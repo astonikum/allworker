@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pick, context, execute } from "./worker.js";
+import { pick, context, execute, settings, modelArgs } from "./worker.js";
 import { createServer } from "node:http";
 test("auto excludes busy, paused and limited providers and respects a pinned agent", () => {
   const agents = ["a", "b", "c", "d"].map((id, i) => ({
@@ -31,6 +31,26 @@ test("context keeps rules, current correction and recent results only", () => {
   const prompt = context(p, j);
   assert.match(prompt, /RULE.*msg5.*TASK.*FIX/s);
   assert.doesNotMatch(prompt, /msg0|future/);
+});
+test("effort stays with its model and an explicit choice overrides the agent", () => {
+  const a = { defaultModel: "demo", effort: "high" };
+  assert.equal(settings(a).effort, "high");
+  assert.equal(settings(a, { model: "other" }).effort, "");
+  assert.equal(settings(a, { effort: "" }).effort, "");
+  const { model, effort } = settings(a, { effort: "low" });
+  assert.deepEqual(modelArgs("codex", model, effort), [
+    "--model",
+    "demo",
+    "-c",
+    'model_reasoning_effort="low"',
+  ]);
+  assert.deepEqual(modelArgs("claude", "opus", "max"), [
+    "--model",
+    "opus",
+    "--effort",
+    "max",
+  ]);
+  assert.deepEqual(modelArgs("codex", undefined, ""), []);
 });
 test("API observes retry-after, then returns a question", async (t) => {
   let n = 0;

@@ -71,11 +71,50 @@ export function codexData(data) {
         });
     }
   }
+  const visible = data.models.filter((m) => !m.hidden);
+  const main = visible.find((m) => m.isDefault);
+  const efforts = {};
+  for (const m of visible) {
+    const levels = (m.supportedReasoningEfforts || [])
+      .map((item) => item.reasoningEffort)
+      .filter(
+        (level) =>
+          typeof level === "string" && /^[a-z0-9_-]{1,32}$/.test(level),
+      );
+    if (levels.length)
+      efforts[m.model || m.id] = {
+        levels,
+        default: levels.includes(m.defaultReasoningEffort)
+          ? m.defaultReasoningEffort
+          : undefined,
+      };
+  }
   return {
     windows,
-    defaultModel: data.models.find((m) => m.isDefault && !m.hidden)?.model,
-    models: data.models.filter((m) => !m.hidden).map((m) => m.model || m.id),
+    efforts,
+    defaultModel: main?.model || main?.id,
+    models: visible.map((m) => m.model || m.id),
   };
+}
+export function effortsFor(a) {
+  if (a.type === "claude")
+    return {
+      sonnet: { levels: ["low", "medium", "high"] },
+      opus: { levels: ["low", "medium", "high", "xhigh", "max"] },
+    };
+  if (a.type === "api")
+    return {
+      "*": { levels: ["none", "minimal", "low", "medium", "high", "xhigh"] },
+    };
+  return a.efforts || {};
+}
+export function checkEffort(a, model, effort) {
+  if (!effort) return "";
+  const catalog = a && effortsFor(a);
+  const info = catalog?.[model || a?.defaultModel] || catalog?.["*"];
+  if (!info?.levels?.includes(effort))
+    throw Error("Выберите доступный уровень рассуждений для этой модели");
+  return effort;
 }
 export function claudeData(a, p, output) {
   let result;
@@ -120,7 +159,10 @@ export async function discover(a, cliRun) {
       "-c",
       script,
     ]);
-    const { windows, models, defaultModel } = codexData(JSON.parse(raw));
+    const { windows, models, defaultModel, efforts } = codexData(
+      JSON.parse(raw),
+    );
+    a.efforts = efforts;
     a.defaultModel = defaultModel;
     a.quota = { at: Date.now(), windows };
     const reset = Math.max(

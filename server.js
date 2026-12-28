@@ -1,7 +1,7 @@
 import { github, connectGithub } from "./github.js";
 import { scrub } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
-import { discover } from "./providers.js";
+import { discover, effortsFor, checkEffort } from "./providers.js";
 import { terminals } from "./terminal.js";
 import { icons } from "lucide";
 import http from "node:http";
@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import http2 from "node:http2";
 import { storage } from "./storage.js";
 import {
+  createHash,
   randomUUID,
   randomBytes,
   scryptSync,
@@ -21,13 +22,14 @@ import {
   provision,
   pick,
   execute,
+  settings,
   ready,
   cliRun,
 } from "./worker.js";
 process.umask(0o077);
 const dir = process.env.AW_DATA || "data";
 const { state, save: persist } = storage(dir);
-let revision = 0;
+let revision = Date.now();
 function save() {
   persist();
   revision++;
@@ -41,18 +43,53 @@ const account = process.env.AW_ACCOUNT_FILE
   : null;
 const password = process.env.AW_PASSWORD || randomBytes(24).toString("hex");
 const username = account?.username || process.env.AW_USER || "";
-const salt = account?.salt || randomUUID();
+const salt = account?.salt || (state.passwordSalt ??= randomUUID());
 const digest = account
   ? Buffer.from(account.digest, "hex")
   : scryptSync(password, salt, 32);
 if (account && (!username || digest.length !== 32 || !account.salt))
   throw Error("Некорректная запись владельца");
 const failures = new Map();
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+const owner = hash(
+  JSON.stringify([username, digest.toString("hex"), process.env.AW_ORIGIN]),
+);
+if (state.owner !== owner) {
+  state.owner = owner;
+  state.sessions = {};
+}
+const sessions = state.sessions;
+const lifetime = 30 * 86400;
+const cookie = process.env.AW_ORIGIN ? "__Host-aw=" : "aw=";
+function session(req) {
+  const token = req.headers.cookie
+    ?.split(/;\s*/)
+    .find((s) => s.startsWith(cookie));
+  if (!token) return;
+  const id = hash(token.slice(cookie.length));
+  if (sessions[id] > Date.now()) return id;
+}
+function setCookie(res, token) {
+  res.setHeader(
+    "Set-Cookie",
+    cookie +
+      token +
+      "; Max-Age=" +
+      (token ? lifetime : 0) +
+      "; HttpOnly; SameSite=Strict; Path=/" +
+      (process.env.AW_ORIGIN ? "; Secure" : ""),
+  );
+}
+function revoke(id) {
+  delete sessions[id];
+  disconnect(id);
+}
 setInterval(() => {
   for (const [ip, entry] of failures)
     if (entry.until <= Date.now()) failures.delete(ip);
+  for (const [id, expires] of Object.entries(sessions))
+    if (expires <= Date.now()) revoke(id);
 }, 60000).unref();
-let cookie = "aw=" + randomUUID();
 const port = Number(process.env.PORT || 4310);
 const check = (ok, message = "Некорректный запрос") => {
   if (!ok) throw Error(message);
@@ -73,16 +110,28 @@ for (const p of projects)
       j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
     }
 save();
+function refreshCodex(a) {
+  discover(a, cliRun)
+    .then((models) => {
+      a.models = models;
+      save();
+    })
+    .catch(() => {});
+}
+for (const a of agents)
+  if (a.type === "codex" && ready(a) && !a.efforts) refreshCodex(a);
 async function work(p, j, a) {
   const ctrl = new AbortController();
   active.set(p.id, ctrl);
   j.status = "running";
   j.answer = "";
   const reviewing = Boolean(j.candidate);
+  const { model, effort } = settings(a, reviewing ? undefined : j);
   if (!reviewing) {
     j.author = a.id;
     j.agent = a.name;
-    j.usedModel = j.model || a.model || a.defaultModel;
+    j.usedModel = model;
+    j.usedEffort = effort;
   }
   a.last = stamp();
   if (!reviewing) j.attempts++;
@@ -115,8 +164,8 @@ async function work(p, j, a) {
     (reviewing ? "Ревью · " : "") +
       a.name +
       " · " +
-      ((reviewing ? a.model || a.defaultModel : j.usedModel) ||
-        "по умолчанию") +
+      (model || "по умолчанию") +
+      (effort ? " · " + effort : "") +
       " · попытка " +
       j.attempts,
   );
@@ -238,12 +287,7 @@ async function work(p, j, a) {
     }
     active.delete(p.id);
     if (a.type === "codex" && !ctrl.signal.aborted) {
-      discover(a, cliRun)
-        .then((models) => {
-          a.models = models;
-          save();
-        })
-        .catch(() => {});
+      refreshCodex(a);
     }
     save();
   }
@@ -325,6 +369,7 @@ async function action(b) {
             connected: a.type === "api" || Boolean(auth),
             ...a,
             hasKey: Boolean(key),
+            efforts: effortsFor(a),
           })),
         };
   }
@@ -386,6 +431,7 @@ async function action(b) {
     check(a);
     const model = b.model ? str(b.model, 160) : "";
     check(a.type !== "api" || model, "Укажите модель");
+    const effort = checkEffort(a, model, b.effort);
     check(
       !projects.some((p) =>
         p.jobs.some((j) => j.worker === a.id && j.status === "running"),
@@ -399,6 +445,7 @@ async function action(b) {
       a.until = 0;
     }
     a.model = model;
+    a.effort = effort;
     return;
   }
   if (b.op === "catalog") {
@@ -411,7 +458,12 @@ async function action(b) {
         ),
       ),
     ];
-    return { models: a.models, quota: a.quota, defaultModel: a.defaultModel };
+    return {
+      models: a.models,
+      quota: a.quota,
+      defaultModel: a.defaultModel,
+      efforts: effortsFor(a),
+    };
   }
   if (b.op === "toggle") {
     check(a);
@@ -449,6 +501,12 @@ async function action(b) {
   if (b.op === "task") {
     check(!b.agent || (a && ready(a)), "Подключите агента");
     check(!b.model || a, "Выберите исполнителя для этой модели");
+    const model = b.model ? str(b.model, 160) : a?.model || a?.defaultModel;
+    const effort = checkEffort(
+      a,
+      model,
+      b.effort ?? (a && settings(a, { model }).effort),
+    );
     if (p.reviewer) {
       check(
         a?.id !== p.reviewer &&
@@ -465,7 +523,8 @@ async function action(b) {
       time: stamp(),
       text: str(b.text, 16000),
       target: a?.id,
-      model: b.model ? str(b.model, 160) : a?.model,
+      model,
+      effort: a ? effort : undefined,
       reviewer: p.reviewer,
       status: "queued",
       notes: "",
@@ -628,7 +687,6 @@ function origin(req) {
     return "http://" + host;
   if (process.env.AW_ORIGIN === "https://" + host) return process.env.AW_ORIGIN;
 }
-const loggedIn = (req) => req.headers.cookie?.split("; ").includes(cookie);
 async function handle(req, res) {
   res.setHeader("Cache-Control", "no-store");
   try {
@@ -672,6 +730,7 @@ async function handle(req, res) {
     }
     const b = JSON.parse(Buffer.concat(chunks));
     res.setHeader("Content-Type", "application/json");
+    const id = session(req);
     if (b.op === "login") {
       const ip = req.socket.remoteAddress;
       const entry = failures.get(ip) || { count: 0, until: Date.now() + 60000 };
@@ -695,25 +754,25 @@ async function handle(req, res) {
         return res.end(JSON.stringify({ named: Boolean(username) }));
       }
       failures.delete(ip);
-      res.setHeader(
-        "Set-Cookie",
-        cookie +
-          "; HttpOnly; SameSite=Strict; Path=/" +
-          (process.env.AW_ORIGIN ? "; Secure" : ""),
-      );
+      if (id) revoke(id);
+      const token = randomBytes(32).toString("base64url");
+      sessions[hash(token)] = Date.now() + lifetime * 1000;
+      persist();
+      setCookie(res, token);
       return res.end(
         JSON.stringify(
           b.withState ? { state: await action({ op: "state" }) } : {},
         ),
       );
     }
-    if (!loggedIn(req)) {
+    if (!id) {
       res.statusCode = 401;
       return res.end(JSON.stringify({ named: Boolean(username) }));
     }
     if (b.op === "logout") {
-      cookie = "aw=" + randomUUID();
-      disconnect();
+      revoke(id);
+      persist();
+      setCookie(res, "");
       return res.end("{}");
     }
     const value = await action(b);
@@ -765,9 +824,9 @@ if (tlsDir)
   }, 3600000).unref();
 const disconnect = terminals(
   server,
+  session,
   (req, id, agentId) => {
     if (
-      !loggedIn(req) ||
       !req.headers.origin ||
       req.headers.origin !== origin(req) ||
       resetting.has(id)
@@ -789,13 +848,7 @@ const disconnect = terminals(
     a.until = 0;
     delete a.quota;
     save();
-    if (a.type === "codex")
-      discover(a, cliRun)
-        .then((models) => {
-          a.models = models;
-          save();
-        })
-        .catch(() => {});
+    if (a.type === "codex") refreshCodex(a);
   },
 );
 server.listen(port, tlsDir ? "0.0.0.0" : "127.0.0.1", () =>

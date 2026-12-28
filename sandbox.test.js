@@ -96,7 +96,8 @@ test(
     await api("login", { username: "test-owner", password: "test" });
     let seen = false,
       reviews = 0;
-    const models = [];
+    const models = [],
+      efforts = [];
     const mock = createServer(async (req, res) => {
       const chunks = [];
       for await (const c of req) chunks.push(c);
@@ -105,7 +106,10 @@ test(
           JSON.stringify({ data: [{ id: "fast" }, { id: "precise" }] }),
         );
       }
-      const { messages, tools, model } = JSON.parse(Buffer.concat(chunks));
+      const { messages, tools, model, reasoning_effort } = JSON.parse(
+        Buffer.concat(chunks),
+      );
+      efforts.push(reasoning_effort);
       models.push(model);
       if (req.url === "/review") {
         assert.equal(tools, undefined);
@@ -241,13 +245,32 @@ test(
       "precise",
     ]);
     await api("settings", { reviewer, test: "test -f checked.txt" });
-    await api("task", { text: "REVIEW_JOB", agent: writer, model: "precise" });
+    await api("configure", {
+      agent: reviewer,
+      model: "judge",
+      effort: "medium",
+    });
+    await api("task", {
+      text: "REVIEW_JOB",
+      agent: writer,
+      model: "precise",
+      effort: "high",
+    });
     const result = await until(
       (s) => s.projects[0].jobs.at(-1).status === "done",
     );
     assert.equal(reviews, 2);
     assert.equal(result.agents[2].quota.windows[0].remaining, 17);
     assert.equal(result.agents[2].model, "fast");
+    assert.equal(result.projects[0].jobs.at(-1).usedEffort, "high");
+    assert.deepEqual(efforts.slice(-6), [
+      "high",
+      "high",
+      "medium",
+      "high",
+      "high",
+      "medium",
+    ]);
     assert.deepEqual(models.slice(-6), [
       "precise",
       "precise",

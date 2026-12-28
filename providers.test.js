@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readHeaders, codexData, claudeData } from "./providers.js";
+import {
+  readHeaders,
+  codexData,
+  claudeData,
+  checkEffort,
+} from "./providers.js";
 import { pick } from "./worker.js";
 
 test("API preserves measured zero, per-model windows, explicit retry and reset times", () => {
@@ -30,9 +35,30 @@ test("Codex reports all account windows and visible models only", () => {
         },
       },
     },
-    models: [{ model: "demo" }, { model: "private", hidden: true }],
+    models: [
+      {
+        id: "demo",
+        isDefault: true,
+        defaultReasoningEffort: "low",
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "ultra" },
+        ],
+      },
+      {
+        model: "private",
+        hidden: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ],
   });
   assert.deepEqual(info.models, ["demo"]);
+  assert.deepEqual(info.efforts, {
+    demo: { levels: ["low", "ultra"], default: "low" },
+  });
+  assert.equal(checkEffort(info, "", "ultra"), "ultra");
+  assert.throws(() => checkEffort(info, "demo", "high"), /рассуждений/);
+  assert.throws(() => checkEffort(undefined, "", "low"), /рассуждений/);
   assert.equal(info.windows.length, 2);
   assert.equal(info.windows[0].reset, 50000);
   assert.equal(info.windows[0].used, 0);

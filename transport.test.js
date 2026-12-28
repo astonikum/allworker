@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { scryptSync } from "node:crypto";
 import { connect } from "node:http2";
+import { storage } from "./storage.js";
 import WebSocket from "ws";
 
 test(
@@ -41,21 +42,33 @@ test(
     };
     writeFileSync(dir + "/account", JSON.stringify(account));
     const origin = "https://localhost:4398";
-    const proc = spawn(process.execPath, ["server.js"], {
-      env: {
-        ...process.env,
-        PORT: "4398",
-        AW_ORIGIN: origin,
-        AW_DATA: dir,
-        AW_MASTER_KEY: "ef".repeat(32),
-        AW_ACCOUNT_FILE: dir + "/account",
-        AW_TLS_DIR: dir,
-      },
-    });
+    let client, proc;
+    const key = "ef".repeat(32);
+    async function start() {
+      proc = spawn(process.execPath, ["server.js"], {
+        env: {
+          ...process.env,
+          PORT: "4398",
+          AW_ORIGIN: origin,
+          AW_DATA: dir,
+          AW_MASTER_KEY: key,
+          AW_ACCOUNT_FILE: dir + "/account",
+          AW_TLS_DIR: dir,
+        },
+      });
+
+      proc.stderr.pipe(process.stderr);
+      await once(proc.stdout, "data");
+      client = connect(origin, { ca, family: 4 });
+    }
+    async function stop() {
+      client.close();
+      await once(client, "close");
+      proc.kill();
+      await once(proc, "exit");
+    }
+    await start();
     t.after(() => proc.kill());
-    proc.stderr.pipe(process.stderr);
-    await once(proc.stdout, "data");
-    const client = connect(origin, { ca, family: 4 });
     t.after(() => client.destroy());
     let cookie = "";
     async function send(b) {
@@ -68,19 +81,29 @@ test(
       });
       req.end(JSON.stringify(b));
       const [headers] = await once(req, "response");
-      if (headers["set-cookie"])
-        cookie = headers["set-cookie"][0].split(";")[0];
+      if (headers["set-cookie"]) {
+        const value = headers["set-cookie"][0];
+        assert.match(
+          value,
+          /^__Host-aw=.*; HttpOnly; SameSite=Strict; Path=\/; Secure$/,
+        );
+        assert.ok(
+          value.includes("Max-Age=" + (b.op === "logout" ? 0 : 2592000) + ";"),
+        );
+        cookie = value.split(";")[0];
+      }
       let body = "";
       for await (const chunk of req) body += chunk;
       return [headers[":status"], JSON.parse(body)];
     }
     assert.equal((await send({ op: "state" }))[0], 401);
-    const [status, { state }] = await send({
+    const login = {
       op: "login",
       username: "owner",
       password: "test",
       withState: true,
-    });
+    };
+    const [status, { state }] = await send(login);
     assert.equal(status, 200);
     assert.deepEqual(await send({ op: "state", revision: state.revision }), [
       200,
@@ -95,7 +118,35 @@ test(
     const [error] = await once(ws, "error");
     assert.match(error.message, /403/);
     assert.equal((await send({ op: "state" }))[0], 200);
-    client.close();
-    await once(client, "close");
+    assert.ok(!("sessions" in state));
+    const first = cookie;
+    await stop();
+    await start();
+    assert.equal((await send({ op: "state" }))[0], 200);
+    cookie = "";
+    await send(login);
+    const second = cookie;
+    assert.notEqual(first, second);
+    await send({ op: "logout" });
+    cookie = first;
+    assert.equal((await send({ op: "state" }))[0], 200);
+    await stop();
+    const db = storage(dir, key);
+    assert.ok(!JSON.stringify(db.state).includes(first.split("=")[1]));
+    assert.equal(Object.keys(db.state.sessions).length, 1);
+    db.state.sessions[Object.keys(db.state.sessions)[0]] = Date.now() - 1;
+    db.save();
+    db.close();
+    await start();
+    cookie = second;
+    assert.equal((await send({ op: "state" }))[0], 401);
+    cookie = first;
+    assert.equal((await send({ op: "state" }))[0], 401);
+    await send(login);
+    await stop();
+    account.digest = scryptSync("changed", account.salt, 32).toString("hex");
+    writeFileSync(dir + "/account", JSON.stringify(account));
+    await start();
+    assert.equal((await send({ op: "state" }))[0], 401);
   },
 );

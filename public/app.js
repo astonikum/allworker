@@ -520,13 +520,32 @@ function modelList(a) {
     .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`)
     .join("");
 }
+function effortPicker(el, a, model, selected) {
+  const base = a?.model || a?.defaultModel;
+  const catalog = a?.efforts;
+  const info = catalog?.[model || base] || catalog?.["*"];
+  const levels = info?.levels || [];
+  const value = selected ?? (!model || model === base ? a?.effort : "");
+  el.parentElement.hidden = el.disabled = !levels.length;
+  el.innerHTML =
+    `<option value="">Авто${info?.default ? " · " + esc(info.default) : ""}</option>` +
+    levels
+      .map((level) => `<option value="${esc(level)}">${esc(level)}</option>`)
+      .join("");
+  el.value = levels.includes(value) ? value : "";
+}
 const choices = new Map();
 function taskModel() {
   const el = $("#model"),
     target = $("#target");
   const choice = choices.get(p.id);
+  const effort = $("#effort");
   if (mode === "correct") {
     el.disabled = true;
+    const level = current.usedEffort || current.effort;
+    effort.disabled = true;
+    effort.parentElement.hidden = !level;
+    effort.innerHTML = `<option value="">${esc(level)}</option>`;
     el.innerHTML = `<option value="">${esc(current.usedModel || current.model || "Модель")}</option>`;
     return;
   }
@@ -556,20 +575,36 @@ function taskModel() {
     [...el.options].some((o) => o.value === choice.model)
   )
     el.value = choice.model;
+  const single =
+    target.options.length === 2 ? agent(target.options[1].value) : null;
+  effortPicker(
+    effort,
+    a || single,
+    el.value,
+    a && choice?.agent === a.id && choice.model === el.value
+      ? choice.effort
+      : undefined,
+  );
 }
 function defaultPicker(a) {
   return `<label>Модель по умолчанию<select id="default-model">${a.type === "api" ? "" : `<option value="">Авто${a.defaultModel ? " · " + esc(a.defaultModel) : ""}</option>`}${modelList(a)}<option data-manual value="">Другая модель…</option></select></label>
-  <input name="model" aria-label="ID модели" hidden value="${esc(a.model)}" placeholder="ID модели">`;
+  <input name="model" aria-label="ID модели" hidden value="${esc(a.model)}" placeholder="ID модели">
+  <label hidden>Уровень рассуждений<select name="effort"></select></label>`;
 }
 function bindDefault(a) {
   const select = $("#default-model"),
     input = modal.querySelector("[name=model]");
   select.value = a.model;
+  const update = () =>
+    effortPicker(modal.querySelector("[name=effort]"), a, input.value.trim());
+  update();
+  input.oninput = update;
   select.onchange = () => {
     input.hidden = !select.selectedOptions[0]?.hasAttribute("data-manual");
     input.required = !input.hidden || a.type === "api";
     if (input.hidden) input.value = select.value;
     else input.select();
+    update();
   };
 }
 function configure(a) {
@@ -594,7 +629,7 @@ function listing() {
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
       return agents
-        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"))}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
+        ? `<section class="connection"><div class="line">${bot(a.type)}<div><b>${esc(a.name)}</b><small>${esc([a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort].filter(Boolean).join(" · "))}</small></div><div>${a.connected === false ? "" : !a.enabled ? "Отключён" : a.until > Date.now() ? "Лимит до " + time(a.until) : job ? "В работе" : "Свободен"}<small>${job ? esc(job.name) : ""}</small></div>${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}</div>${limits(a)}</section>`
         : `<section class="line">${icon("box")}${button("open", "", a.name, a.name, a.id)}<small>${a.jobs.filter(pending).length} в работе и очереди</small></section>`;
     })
     .join("")}</article>`;
@@ -612,7 +647,7 @@ function chat() {
    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
    .join(
      "",
-   )}</select></label><select id="model" aria-label="Модель задачи"></select><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
+   )}</select></label><select id="model" aria-label="Модель задачи"></select><label class="picker reasoning" hidden title="Уровень рассуждений">${icon("brain")}<select id="effort" aria-label="Уровень рассуждений"></select></label><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
  <aside><div class="tabs">${button("queue", "list-todo", "Задачи " + list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
  ${
    ["running", "question", "queued", "failed", "done", "cancelled"]
@@ -741,7 +776,7 @@ function message(j) {
    .map((x) => '<div class="user">' + esc(x) + "</div>")
    .join("")}
  <header>${bot((a || agent(j.target))?.type)}<b>${j.reviewing ? "Ревью · " + esc(agent(j.reviewer)?.name) : esc(j.agent || agent(j.target)?.name || "Авто")}</b><small class="${j.status}">${statuses[j.status]}</small><div class="grow"></div>${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Повторить", "Повторить", j.id) : ""}</header>
- ${j.usedModel || j.model || j.reviewer ? `<small class="meta">${esc(j.usedModel || j.model)}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
+ ${j.usedModel || j.model || j.reviewer ? `<small class="meta">${esc([j.usedModel || j.model, j.usedEffort ?? j.effort].filter(Boolean).join(" · "))}${j.reviewer ? " · Рецензент " + esc(agent(j.reviewer)?.name) : ""}</small>` : ""}
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
  <div class="answer">${formatted(j.answer)}</div>
@@ -853,6 +888,7 @@ async function click(op, id) {
             text,
             agent: $("#target").value,
             model: $("#model").value,
+            effort: $("#target").value ? $("#effort").value : undefined,
             job: correction?.id,
           },
           true,
@@ -889,6 +925,7 @@ async function click(op, id) {
           ...agent(id),
           ...data,
           model: form.elements.model.value,
+          effort: form.elements.effort.value,
         };
         $("#default-picker").innerHTML = defaultPicker(updated);
         bindDefault(updated);
@@ -1060,6 +1097,16 @@ document.oninput = (e) => {
         .includes(e.target.value.toLowerCase());
 };
 document.onchange = (e) => {
+  if (e.target.id === "effort") {
+    const target = $("#target");
+    const id = target.value || target.options[1].value;
+    choices.set(p.id, {
+      agent: id,
+      model: $("#model").value || agent(id).model,
+      effort: e.target.value,
+    });
+    taskModel();
+  }
   if (e.target.id === "target" || e.target.id === "model") {
     const option = $("#model").selectedOptions[0];
     const model = e.target.id === "model" ? option.value : "";

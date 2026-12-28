@@ -1,5 +1,5 @@
 import { cliEvents, scrub, usage } from "./activity.js";
-import { headers, readHeaders, claudeData } from "./providers.js";
+import { headers, readHeaders, claudeData, checkEffort } from "./providers.js";
 import { readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 export function docker(args, input = "", signal, onData) {
@@ -180,7 +180,7 @@ Prior tasks and results: ${JSON.stringify(history)}
 Task: ${j.text}
 Progress and clarifications: ${j.notes.slice(-6000)}`;
 }
-async function api(a, p, prompt, signal, log, model, reviewing) {
+async function api(a, p, prompt, signal, log, model, effort, reviewing) {
   const messages = [
     {
       role: "system",
@@ -198,6 +198,7 @@ async function api(a, p, prompt, signal, log, model, reviewing) {
       headers: headers(a),
       body: JSON.stringify({
         model,
+        reasoning_effort: effort || undefined,
         messages,
         tools: reviewing
           ? undefined
@@ -255,13 +256,29 @@ async function api(a, p, prompt, signal, log, model, reviewing) {
   }
   return "CONTINUE: Tool budget reached. Inspect working tree.";
 }
+export function settings(a, job = {}) {
+  const base = a.model || a.defaultModel;
+  const model = job.model || base;
+  const effort = job.effort ?? (model === base ? a.effort : "");
+  return { model, effort: effort || "" };
+}
+export function modelArgs(type, model, effort) {
+  const args = model ? ["--model", model] : [];
+  if (effort) {
+    if (type === "codex")
+      args.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
+    else args.push("--effort", effort);
+  }
+  return args;
+}
 export async function execute(a, p, j, signal, log = () => {}, reviewPrompt) {
   const reviewing = Boolean(reviewPrompt);
-  const model = reviewing ? a.model : j.model || a.model;
+  const { model, effort } = settings(a, reviewing ? undefined : j);
+  checkEffort(a, model, effort);
   const prompt = reviewPrompt || context(p, j);
   let answer;
   if (a.type === "api")
-    answer = await api(a, p, prompt, signal, log, model, reviewing);
+    answer = await api(a, p, prompt, signal, log, model, effort, reviewing);
   else {
     const stream = cliEvents(a.type, log);
     const args =
@@ -297,7 +314,7 @@ export async function execute(a, p, j, signal, log = () => {}, reviewPrompt) {
                 ]
               : ["--dangerously-skip-permissions"]),
           ];
-    if (model) args.push("--model", model);
+    args.push(...modelArgs(a.type, model, effort));
     if (a.type === "codex") args.push("-");
     try {
       answer = await cliRun(
