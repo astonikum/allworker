@@ -45,8 +45,45 @@ applyTheme();
 
 const brand =
   '<strong class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M1 22 11 4h7L5 28zm8 6L22 4l4 7-9 17zm12 0 7-13 4 7-3 6z"/></svg>Allworker</strong>';
-const bot = (t) =>
-  `<svg class="bot ${t}" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="currentColor"/><path fill="#202032" d="${t === "claude" ? "M6 12h4V9h12v3h4v11H6z" : t === "codex" ? "M5 11h22v11H5z" : "M6 13h3V9h14v4h3v7h-3v3H9v-3H6z"}"/><path stroke="white" stroke-width="3" d="M12 14v5m8-5v5"/></svg>`;
+// The UUID already contains random bytes. Reuse them so every client draws the same face.
+function avatar(a) {
+  if (!a) return icon("bot");
+  const [color, ears, eyes, tilt] = a.id
+    .slice(0, 8)
+    .padEnd(8, "0")
+    .match(/../g)
+    .map((x) => parseInt(x, 16) || 0);
+  const [sky, shell, light] = [
+    ["#ffe4a8", "#ef8641", "#fff3cc"],
+    ["#a6e3ff", "#3f8edd", "#d0fcff"],
+    ["#ffcad6", "#df5995", "#ffe4ee"],
+    ["#97e6d3", "#2caa90", "#b6fff1"],
+    ["#ffd1b2", "#f46c55", "#fff2ac"],
+    ["#d9ee95", "#7db447", "#ecffac"],
+    ["#d5c7ff", "#8866d9", "#f6e5ff"],
+  ][color % 7];
+  const top = [
+    '<path d="M24 17V8" stroke="#262641" stroke-width="2"/><circle cx="24" cy="8" r="3"/>',
+    '<path d="M9 22V7Q10 5 21 15H27Q38 5 39 7V22Z"/>',
+    '<rect x="5" y="19" width="38" height="12" rx="5"/><rect x="18" y="8" width="12" height="9" rx="4"/>',
+    '<path d="M15 16Q6 1 16 6L23 15M33 16Q42 1 32 6L25 15"/>',
+  ][ears % 4];
+  const gaze = [
+    "M18 22v5m12-5v5",
+    "M15 26q3-7 6 0m6 0q3-7 6 0",
+    "M18 22v5m10-2h5",
+    "M17 24h2m10 0h2",
+  ][eyes % 4];
+  return `<svg class="bot" viewBox="0 0 48 48" aria-hidden="true" fill="${shell}">
+    <circle cx="24" cy="24" r="24" fill="${sky}"/>
+    <rect x="10" y="36" width="28" height="22" rx="11"/>
+    <g transform="rotate(${(tilt % 21) - 10} 24 24)">${top}
+      <rect x="8" y="12" width="32" height="26" rx="${8 + (eyes % 6)}" fill="#fffcf6"/>
+      <rect x="11" y="17" width="26" height="16" rx="${5 + (ears % 4)}" fill="#23253c"/>
+      <path d="${gaze}" stroke="${light}" stroke-width="3.3" stroke-linecap="round"/>
+      <path d="M22 28q2 2 4 0" fill="none" stroke="${light}" stroke-width="1.5" stroke-linecap="round"/>
+    </g></svg>`;
+}
 const statuses = {
   queued: "В очереди",
   running: "В работе",
@@ -620,8 +657,11 @@ function render(force = true) {
     ]),
   );
   const sidebar = $("aside")?.scrollTop || 0;
+  const gridTop = $(".agent-grid")?.scrollTop || 0;
+  const projectsTop = $("nav section")?.scrollTop || 0;
   nav.innerHTML = `<header>${brand}${button("menu", "panel-left", "", "Меню")}</header>
  ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
+ ${state.agents.length ? `<div class="agent-grid" role="group" aria-label="Квоты агентов">${state.agents.map(agentTile).join("")}</div>` : ""}
  <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
  ${roots()
    .map(
@@ -631,6 +671,8 @@ function render(force = true) {
    .join("")}</section>
  <footer>${icon("hard-drive")}<span>Личный сервер</span>${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
+  if (gridTop && $(".agent-grid")) $(".agent-grid").scrollTop = gridTop;
+  $("nav section").scrollTop = projectsTop;
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(root(p).name)}</h1>${button("manage", "settings-2", "", "Настройки проекта", root(p).id)}${button("routing", "workflow", "", "Маршрутизация", root(p).id)}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
     for (const el of document.querySelectorAll(".activity[open]")) {
@@ -667,14 +709,7 @@ function sliderValues(f) {
     ]),
   );
 }
-function limits(a, edits) {
-  const q = a.quota;
-  if (!q?.windows.length)
-    return a.quotaError
-      ? '<small class="problem">Квота недоступна</small>'
-      : edits
-        ? "<small>Пороги появятся после получения квот.</small>"
-        : "";
+function windowLabel(w) {
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
@@ -684,20 +719,93 @@ function limits(a, edits) {
     requests: "Запросы",
     "project-tokens": "Токены проекта",
   };
+  const duration =
+    w.minutes === 300
+      ? "5 часов"
+      : w.minutes === 10080 || w.unit.startsWith("seven_day_")
+        ? "7 дней"
+        : w.minutes === 1440
+          ? "24 часа"
+          : w.minutes
+            ? w.minutes + " мин"
+            : "";
+  const title = w.unit === "codex" && duration ? "" : labels[w.unit] || w.unit;
+  return { title, duration };
+}
+function usedPercent(w) {
+  return (
+    w.used ??
+    (w.limit > 0 && w.remaining != null
+      ? (100 * (w.limit - w.remaining)) / w.limit
+      : null)
+  );
+}
+function agentTile(a) {
+  const windows = a.connected ? a.quota?.windows || [] : [];
+  const short =
+    windows.find(
+      (w) =>
+        w.unit === "five_hour" || (w.unit === "codex" && w.minutes === 300),
+    ) || windows.find((w) => w.minutes === 300);
+  const week =
+    windows.find(
+      (w) =>
+        w.unit === "seven_day" || (w.unit === "codex" && w.minutes === 10080),
+    ) ||
+    windows.find((w) => w.minutes === 10080 || w.unit.startsWith("seven_day_"));
+  const pair = short || week ? [short, week] : [windows[0], windows[1]];
+  const status = !a.connected
+    ? "Нет подключения"
+    : !a.enabled
+      ? "На паузе"
+      : a.capped && !a.quotaError
+        ? "Порог расхода"
+        : a.until > Date.now()
+          ? "Лимит исчерпан"
+          : "";
+  const info = [a.name, status, a.quotaError ? "Нет связи с провайдером" : ""];
+  const arcs = pair
+    .map((w, i) => {
+      const d = "M3.3 21 A21 21 0 0 1 44.7 21";
+      const value =
+        w && !a.quotaError && !(w.reset && w.reset <= Date.now())
+          ? usedPercent(w)
+          : null;
+      const known = Number.isFinite(value);
+      const used = known ? Math.min(100, Math.max(0, value)) : 0;
+      const { title, duration } = w ? windowLabel(w) : {};
+      const label =
+        [title, duration].filter(Boolean).join(" ") ||
+        (i ? "Нижняя дуга" : "Верхняя дуга");
+      const amount = known
+        ? used.toLocaleString("ru", { maximumFractionDigits: 1 }) + "%"
+        : "";
+      info.push(
+        known ? `${label} — использовано ${amount}` : `${label} — нет данных`,
+      );
+      return `<g ${i ? 'transform="translate(0 48) scale(1 -1)"' : ""}>
+      <path d="${d}" ${known ? "" : 'stroke-dasharray="1 5"'}/>
+      ${used > 0 ? `<path d="${d}" class="${used >= (w.cap ?? 100) ? "spent" : i ? "week" : "short"}" pathLength="100" stroke-dasharray="${used} 100"/>` : ""}
+    </g>`;
+    })
+    .join("");
+  const label = esc(info.filter(Boolean).join("\n"));
+  return `<button data-op="configure" data-id="${esc(a.id)}" aria-label="${label}" title="${label}">
+    ${avatar(a)}<svg class="arcs" viewBox="0 0 48 48" aria-hidden="true">${arcs}</svg>
+    ${!a.connected || !a.enabled ? `<span>${icon(!a.connected ? "unplug" : "pause")}</span>` : ""}
+  </button>`;
+}
+function limits(a, edits) {
+  const q = a.quota;
+  if (!q?.windows.length)
+    return a.quotaError
+      ? '<small class="problem">Квота недоступна</small>'
+      : edits
+        ? "<small>Пороги появятся после получения квот.</small>"
+        : "";
   return `<div class="limits">${q.windows
     .map((w) => {
-      const duration =
-        w.minutes === 300
-          ? "5 часов"
-          : w.minutes === 10080 || w.unit.startsWith("seven_day_")
-            ? "7 дней"
-            : w.minutes === 1440
-              ? "24 часа"
-              : w.minutes
-                ? w.minutes + " мин"
-                : "";
-      const title =
-        w.unit === "codex" && duration ? "" : labels[w.unit] || w.unit;
+      const { title, duration } = windowLabel(w);
       const percent =
         w.used ?? (w.limit ? (100 * w.remaining) / w.limit : null);
       const label = w.remaining != null ? "Осталось" : "Использовано";
@@ -713,8 +821,8 @@ function limits(a, edits) {
               }[w.status] || "Нет данных";
       const heading = `<div class="metric"><b>${esc(title || duration)}</b>${title && duration ? fact("clock", "Период", duration) : ""}</div>`;
       const cap = edits?.[w.key] ?? w.cap ?? 100;
-      if (edits && w.key && (w.used != null || w.limit > 0)) {
-        const used = w.used ?? (100 * (w.limit - w.remaining)) / w.limit;
+      if (edits && w.key && Number.isFinite(usedPercent(w))) {
+        const used = usedPercent(w);
         return `<div class="slider">
           ${heading}
           <div class="metric"><span>Использовано</span><b>${used.toLocaleString("ru", { maximumFractionDigits: 1 })}%</b></div>
@@ -860,7 +968,7 @@ function configure(a) {
   popup(
     "Настройки агента",
     `<input type="hidden" name="agent" value="${a.id}">
- <div class="agent-name">${bot(a.type)}<b>${esc(a.name)}</b></div>
+ <div class="agent-name">${avatar(a)}<b>${esc(a.name)}</b></div>
  <div id="default-picker">${defaultPicker(a)}</div>
  ${a.type !== "claude" && a.connected !== false ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
  <div id="catalog"></div><div id="quota">${limits(a, {})}</div>
@@ -948,7 +1056,7 @@ function routing(project) {
           (a) => `<div class="route-node">
       <span class="link-arrow">${icon("arrow-down")}</span>
       <input type="checkbox" name="executor" value="${a.id}" aria-label="Включить в маршрут ${esc(a.name)}" ${!project.order || order.includes(a.id) ? "checked" : ""}>
-      ${bot(a.type)}<div class="grow"><b>${esc(a.name)}</b><small>${routeStatus(project, a)}</small></div>
+      ${avatar(a)}<div class="grow"><b>${esc(a.name)}</b><small>${routeStatus(project, a)}</small></div>
       ${button("earlier", "arrow-up", "", "Выше", a.id)}${button("later", "arrow-down", "", "Ниже", a.id)}
       ${pauseButton(project, a.id)}
     </div>`,
@@ -1002,7 +1110,7 @@ function listing() {
                   : "Порог расхода"
                 : "Лимит исчерпан"
               : "Свободен";
-      return `<section class="connection"><div class="line">${bot(a.type)}
+      return `<section class="connection"><div class="line">${avatar(a)}
       <b>${esc(a.name)}</b><div class="grow"></div>
       ${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}
       ${button("configure", "settings-2", "Настройки", "Настройки агента", a.id)}
@@ -1352,7 +1460,7 @@ function message(j) {
      return `<div class="user correction" role="group" aria-label="Корректировка">${icon("corner-up-left")}<div>${esc(text)}${media(text)}</div></div>`;
    })
    .join("")}
- <header>${bot((a || agent(j.target))?.type)}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
+ <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
  <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
