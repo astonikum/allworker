@@ -237,6 +237,47 @@ let repos = [],
   repo,
   gitData,
   historyTab = false;
+function githubIdentity() {
+  const avatar = state.githubAvatar || p?.githubAvatar;
+  const login = state.githubLogin || p?.githubLogin;
+  return (
+    (avatar
+      ? `<img class="github-avatar" alt="" referrerpolicy="no-referrer" src="${esc(avatar)}">`
+      : icon("key-round")) +
+    `<span>${login ? "@" + esc(login) : "GitHub"}</span>`
+  );
+}
+const githubButton = () =>
+  `<button type="button" data-op="github" title="GitHub">${githubIdentity()}</button>`;
+function githubDialog() {
+  const failures = state.projects.filter((x) => x.githubError);
+  popup(
+    "GitHub",
+    `<div class="agent-name">${githubIdentity()}</div>
+    ${failures.map((x) => `<p class="problem">${esc(x.name)} — ${esc(x.githubError)}</p>`).join("")}
+    <p class="hint">Доступ для всех проектов и их копий.</p>${button("githubWeb", "external-link", state.githubLogin ? "Сменить аккаунт" : "Войти через GitHub")}${button("githubToken", "key-round", "Подключить токен")}`,
+  );
+}
+async function githubWeb() {
+  popup(
+    "Вход в GitHub",
+    `<div id="device">${icon("loader")} Получаем код…</div>`,
+  );
+  const el = $("#device");
+  let start = true;
+  while (modal.open && el.isConnected) {
+    const { state: next, code } = await api("githubDevice", { start }, true);
+    if (next) {
+      applyState(next);
+      if (el.isConnected && modal.open) githubDialog();
+      return;
+    }
+    start = false;
+    if (code && !el.querySelector("code"))
+      el.innerHTML = `<code>${esc(code)}</code>${button("copyCode", "copy", "", "Скопировать код")}<a href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">github.com/login/device ${icon("external-link")}</a>`;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
 async function openGit(path) {
   if (path === undefined) {
     repos = await api("repos");
@@ -244,11 +285,7 @@ async function openGit(path) {
       return popup(
         "Git",
         "<p>В проекте ещё нет репозиториев. Попросите агента выполнить git init или клонировать репозиторий в /work.</p>" +
-          button(
-            "github",
-            "key-round",
-            p.githubLogin ? "@" + p.githubLogin : "Подключить GitHub",
-          ),
+          githubButton(),
       );
     path = repos[0];
   }
@@ -261,7 +298,7 @@ async function openGit(path) {
 async function renderGit() {
   if ($("[role=alert]")) document.body.append($("[role=alert]"));
   const { history, branch, changes } = gitData;
-  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${button("github", "key-round", p.githubLogin ? "@" + p.githubLogin : "GitHub", "GitHub")}</header>
+  browser.innerHTML = `<header>${button("back", "arrow-left", "К чату")}<div class="grow"></div>${consoleButton(repo)}${button("gitRefresh", "refresh-cw", "", "Обновить")}${githubButton()}</header>
  <div class="path">${icon("git-fork")}<select id="repo" aria-label="Репозиторий">${repos.map((r) => `<option value="${esc(r)}" ${r === repo ? "selected" : ""}>${esc(r === "." ? p.name : r)}</option>`).join("")}</select>${fact("git-branch", "Ветка", branch)}</div>
  <div class="git"><section><div class="tabs">${button("changes", "files", "Изменения", "Изменения", "", changes.length)}${button("history", "history", "История")}</div>
  ${historyTab ? history.map(([sha, author, date, title]) => `<button data-op="commit" data-id="${sha}">${icon("git-commit-horizontal")}<span>${esc(title)}<span class="facts commit"><code>${esc(sha.slice(0, 7))}</code>${fact("user", "Автор", author)}${fact("calendar", "Дата", date)}</span></span></button>`).join("") || "<p>Коммитов пока нет</p>" : changes.map((f) => `<button data-op="diff" data-id="${esc(f.name)}"><code>${esc(f.status)}</code><span>${esc(f.name)}</span></button>`).join("") || "<p>Изменений нет</p>"}</section><article id="patch"></article></div>`;
@@ -475,6 +512,8 @@ function popup(title, body, op = "", submit = "Сохранить") {
     const f = e.currentTarget;
     if (!op) return;
     const b = Object.fromEntries(new FormData(f));
+    if (["editTask", "deleteTask", "effort"].includes(op))
+      b.version = Number(b.version);
     if (op === "configure") b.caps = sliderValues(f);
     if (op === "parallel") b.omitCaches = f.elements.omitCaches.checked;
     if (op === "routing") {
@@ -497,6 +536,13 @@ function popup(title, body, op = "", submit = "Сохранить") {
       const result = await api(op, b, true);
       if (!f.isConnected || !modal.open) return applyState(result.state);
       modal.close();
+      if (op === "deleteTask" && panes.includes(b.job)) {
+        const next = owner(b.job).jobs.find((x) => x.thread === b.job)?.id;
+        panes = panes.flatMap((id) =>
+          id !== b.job ? [id] : next ? [next] : [],
+        );
+        if (selected === b.job) selected = next || panes[0] || "";
+      }
       if (op === "deleteProject") {
         localStorage.removeItem("choice:" + b.project);
         const deleted = state.projects.find((x) => x.id === b.project);
@@ -532,10 +578,7 @@ function popup(title, body, op = "", submit = "Сохранить") {
       applyState(result.state);
       if (op === "github") {
         f.reset();
-        if (browser.open)
-          browser.querySelector('[data-op="github"]').lastChild.textContent =
-            "@" + p.githubLogin;
-        warn({ message: "GitHub подключён" });
+        githubDialog();
       }
     } catch (e) {
       warn(e);
@@ -785,9 +828,12 @@ function render(force = true) {
   const sidebar = $("aside")?.scrollTop || 0;
   const gridTop = $(".agent-grid")?.scrollTop || 0;
   const projectsTop = $("nav section")?.scrollTop || 0;
+  const gitAccount = browser.querySelector('[data-op="github"]');
+  if (gitAccount) gitAccount.innerHTML = githubIdentity();
   nav.innerHTML = `<header>${brand}${button("menu", "panel-left", "", "Меню")}</header>
  ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
  ${state.agents.length ? `<div class="agent-grid" role="group" aria-label="Квоты агентов">${state.agents.map(agentTile).join("")}</div>` : ""}
+ ${githubButton()}
  <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
  ${roots()
    .map(
@@ -1289,11 +1335,24 @@ function pane(t) {
     <div class="feed" data-chat="${t.id}"><article>${t.jobs.map(message).join("")}</article></div>
   </section>`;
 }
+function queueActions(j) {
+  return (
+    (j.status === "queued"
+      ? button("editTask", "pencil", "", "Изменить задачу", j.id)
+      : "") +
+    (["queued", "cancelled"].includes(j.status)
+      ? button("deleteTask", "trash-2", "", "Удалить задачу", j.id)
+      : "")
+  );
+}
 function taskPanel(all) {
-  const items = [...all.values()].map((t) => ({
-    ...t,
-    job: t.jobs.find(pending) || t.jobs.at(-1),
-  }));
+  const items = [...all.values()].flatMap((t) => {
+    const pendingJobs = t.jobs.filter(pending);
+    return (pendingJobs.length ? pendingJobs : [t.jobs.at(-1)]).map((job) => ({
+      ...t,
+      job,
+    }));
+  });
   return `<aside><div class="tabs">${button("queue", "list-todo", "Задачи", "Задачи", "", items.filter((t) => pending(t.job)).length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
     ${panes.length ? button("overview", "messages-square", "Общий чат") : ""}
     ${
@@ -1301,21 +1360,37 @@ function taskPanel(all) {
         .map((s) => {
           const rows = items
             .filter((t) => t.job.status === s)
-            .sort((a, b) => b.job.time - a.job.time);
+            .sort((a, b) =>
+              s === "queued"
+                ? a.job.time - b.job.time
+                : b.job.time - a.job.time,
+            );
           if (!rows.length) return "";
           return `<h3>${statuses[s]}${counter(rows.length)}</h3>${rows
             .map(
               (
                 t,
               ) => `<div class="task-row ${t.id === selected ? "selected" : panes.includes(t.id) ? "visible" : ""}">
-        <button class="job ${s}" data-op="jump" data-id="${t.id}" aria-pressed="${selected === t.id}">${icon(statusIcon[s])}<span>${esc(t.jobs[0].text.slice(0, 95))}<small>${t.workspace.parent ? icon("git-fork") : ""}${jobAgent(t.job)}${t.jobs.length > 1 ? counter(t.jobs.length) : ""}</small></span></button>
-        ${items.length > 1 && (panes.length < 2 || !panes.includes(t.id)) ? button("split", "columns-2", "", "Открыть рядом", t.id) : ""}
+        <button class="job ${s}" data-op="jump" data-id="${t.id}" aria-pressed="${selected === t.id}">${icon(statusIcon[s])}<span>${esc((s === "queued" || s === "cancelled" ? t.job : t.jobs[0]).text.slice(0, 95))}<small>${t.workspace.parent ? icon("git-fork") : ""}${jobAgent(t.job)}${t.jobs.length > 1 ? counter(t.jobs.length) : ""}</small></span></button>
+        ${queueActions(t.job)}
+        ${all.size > 1 && (panes.length < 2 || !panes.includes(t.id)) ? button("split", "columns-2", "", "Открыть рядом", t.id) : ""}
       </div>`,
             )
             .join("")}`;
         })
         .join("") || "<p>Задач пока нет</p>"
-    }</aside>`;
+    }${group(p)
+      .filter((x) => x.parent && !x.jobs.length)
+      .map((x) =>
+        button(
+          "deleteProject",
+          "trash-2",
+          x.name,
+          "Удалить пустую копию",
+          x.id,
+        ),
+      )
+      .join("")}</aside>`;
 }
 function chat() {
   main.dataset.mode = mode;
@@ -1603,6 +1678,25 @@ function notices(j) {
     : alertRow(rows.at(-1));
   return `<div class="notices" role="status">${previous.length ? `<details><summary>${current}<span class="events-total" title="Предыдущие события">${icon("chevron-right")}${counter(previous.length)}<span class="sr">Предыдущие события</span></span></summary>${previous.map(alertRow).join("")}</details>` : current}</div>`;
 }
+function taskFacts(j) {
+  const a = agent(j.author || j.target);
+  const model = j.usedModel || j.model;
+  const effort =
+    j.status === "running" ? j.usedEffort : (j.effort ?? j.usedEffort);
+  const levels = a?.efforts?.[model || a.defaultModel] || a?.efforts?.["*"];
+  if (!pending(j) || j.reviewing || !levels?.levels?.length)
+    return modelFacts(model, effort);
+  return (
+    fact("cpu", "Модель", model) +
+    button(
+      "effort",
+      "brain",
+      effort || levels.default || "Авто",
+      "Изменить уровень рассуждений",
+      j.id,
+    )
+  );
+}
 function message(j) {
   const a = agent(j.reviewing ? j.reviewer : j.author || j.worker);
   const prompts = [
@@ -1617,7 +1711,7 @@ function message(j) {
   const rows = timeline.get(j.id);
   return `<section id="j${j.id}">${prompts.slice(0, -1).join("")}
  <div class="job-top">${prompts.at(-1)}
- <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small> <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div><div class="grow"></div>${j.count == null ? "" : `<button type="button" class="history-toggle" data-op="history" data-id="${j.id}" aria-expanded="${isOpen(j)}">${icon("chevron-right")}Ход работы${counter(Math.max(j.count, rows?.length || 0))}</button>`}${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
+ <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small> <div class="meta facts">${taskFacts(j)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div><div class="grow"></div>${j.count == null ? "" : `<button type="button" class="history-toggle" data-op="history" data-id="${j.id}" aria-expanded="${isOpen(j)}">${icon("chevron-right")}Ход работы${counter(Math.max(j.count, rows?.length || 0))}</button>`}${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${queueActions(j)}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
  ${j.status === "running" ? `<div class="latest">${esc(latestMessage(rows))}</div>` : ""}
  </div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
@@ -1732,7 +1826,7 @@ async function click(op, id) {
             .join("")}</select></label>
         <label>Задача<textarea name="text" required rows="4" maxlength="16000">${esc(mode === "task" && draft && p === projectById ? draft.value : "")}</textarea></label>
         <label class="exact"><input type="checkbox" name="omitCaches" checked>Пропустить кэши с меткой CACHEDIR.TAG</label>
-        <p class="hint">Чат откроется рядом. Копируются и скрытые файлы. Подключение GitHub остаётся в исходном контейнере. Слияние вручную.</p>`,
+        <p class="hint">Чат откроется рядом. Копируются и скрытые файлы. GitHub общий для всех проектов. Слияние вручную.</p>`,
         "parallel",
         "Скопировать и запустить",
       );
@@ -1970,17 +2064,24 @@ async function click(op, id) {
       };
       return reviewer.onchange();
     }
-    case "github": {
+    case "github":
+      return githubDialog();
+    case "githubWeb":
+      return githubWeb();
+    case "copyCode":
+      await navigator.clipboard.writeText($("#device code").textContent);
+      return;
+    case "githubToken": {
       popup(
         "GitHub",
-        (p.githubLogin ? fact("user", "Аккаунт", "@" + p.githubLogin) : "") +
-          `<p>${p.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен всем агентам проекта.</p>` +
+        `<div class="agent-name">${githubIdentity()}</div>` +
+          `<p>${p?.legacyGithub ? "Старый токен мог сохраниться на диске контейнера. Отзовите его перед заменой. " : ""}Токен доступен агентам всех проектов и копий.</p>` +
           (state.githubEnvAvailable
             ? '<label>Источник<select name="source"><option value="env">GITHUB_TOKEN сервера</option><option value="manual">Ввести вручную</option></select></label>'
             : "") +
           field("key", "Токен GitHub", "", "password"),
         "github",
-        p.github ? "Заменить" : "Подключить",
+        state.githubLogin ? "Заменить" : "Подключить",
       );
       const { source, key } = modal.querySelector("form").elements;
       key.autocomplete = "off";
@@ -2029,6 +2130,44 @@ async function click(op, id) {
       if (agent(id).enabled && !confirmPause(id)) return;
       result = await api(op, { agent: id }, true);
       break;
+    case "effort":
+    case "editTask":
+    case "deleteTask": {
+      const workspace = owner(id);
+      const job = workspace?.jobs.find((x) => x.id === id);
+      if (!job) throw Error("Задача больше не существует");
+      const edit = op === "editTask";
+      const fields =
+        projectId(workspace) +
+        `<input type="hidden" name="job" value="${job.id}">
+        <input type="hidden" name="status" value="${job.status}">
+        <input type="hidden" name="version" value="${job.version || 0}">`;
+      if (op === "effort") {
+        const a = agent(job.author || job.target);
+        const model = job.usedModel || job.model;
+        const info = a.efforts[model || a.defaultModel] || a.efforts["*"];
+        const value =
+          job.status === "running"
+            ? job.usedEffort
+            : (job.effort ?? job.usedEffort);
+        return popup(
+          "Уровень рассуждений",
+          fields +
+            `<label>${esc(model)}<select name="effort" required>${info.levels.map((x) => `<option ${x === value ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>${job.status === "running" ? '<p class="hint">Задача продолжится с сохранённым контекстом. Перезапуск контейнера прервёт команды и консоль.</p>' : ""}`,
+          op,
+          job.status === "running" ? "Применить и продолжить" : "Сохранить",
+        );
+      }
+      return popup(
+        edit ? "Изменить задачу" : "Удалить задачу?",
+        fields +
+          (edit
+            ? `<textarea aria-label="Задача" name="text" required autofocus maxlength="16000" rows="8">${esc(job.text)}</textarea>`
+            : `<div class="remove-preview">${esc(job.text)}</div><p class="hint">Файлы и другие сообщения останутся.</p>`),
+        op,
+        edit ? "Сохранить" : "Удалить",
+      );
+    }
     case "retry":
     case "cancel":
       result = await api(op, { job: id }, true);

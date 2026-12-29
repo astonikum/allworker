@@ -2082,3 +2082,59 @@ dialog:has(#default-picker) header {
   margin: auto;
   color: var(--blue);
 }
+.task-row > button:not(.job) {
+  color: var(--muted);
+  padding: 10px 6px;
+}
+.task-row > button:not(.job):hover,
+[data-op="editTask"] {
+  color: var(--blue);
+}
+.task-row > [data-op="deleteTask"]:hover,
+[data-op="deleteTask"]:hover {
+  color: var(--danger);
+}
+.remove-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 35dvh;
+  overflow: auto;
+}
+form:has(.remove-preview) .primary {
+  background: var(--danger);
+  color: var(--surface);
+}
+.github-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+}
+[data-op="github"] span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#device code {
+  font-size: 22px;
+  user-select: all;
+}
+#device a {
+  width: 100%;
+}
+.meta [data-op="effort"] {
+  font-size: inherit;
+  gap: 5px;
+  padding: 4px 6px;
+  background: var(--tint);
+  color: var(--blue);
+}
+.meta [data-op="effort"] svg {
+  width: 16px;
+  height: 16px;
+}

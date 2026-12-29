@@ -239,6 +239,35 @@ test(
     assert.equal(resumed.attempts - resumed.interruptions, 1);
     assert.equal(resumed.notices.at(-1).type, "restart");
     assert.equal(next.status, "queued");
+    const running = {
+      job: first.id,
+      status: "running",
+      version: resumed.version,
+    };
+    await assert.rejects(api("deleteTask", running));
+    await assert.rejects(api("effort", { ...running, effort: "invalid" }));
+    seen = false;
+    await api("effort", { ...running, effort: "high" });
+    const changedLevel = await until(() => seen);
+    assert.equal(changedLevel.projects[0].jobs[0].usedEffort, "high");
+    assert.equal(efforts.at(-1), "high");
+    await assert.rejects(api("effort", { ...running, effort: "low" }));
+    const queued = { job: next.id, status: "queued", version: 0 };
+    await assert.rejects(api("editTask", { ...queued, text: "   " }));
+    await api("editTask", { ...queued, text: "SECOND EDIT" });
+    await assert.rejects(api("deleteTask", queued));
+    await api("task", { text: "REMOVE" });
+    const remove = (await api("state")).projects[0].jobs.at(-1);
+    await api("task", { thread: remove.id, text: "FOLLOW" });
+    const follow = (await api("state")).projects[0].jobs.at(-1);
+    await api("deleteTask", { ...queued, job: remove.id });
+    const remaining = (await api("state")).projects[0].jobs;
+    assert.equal(remaining.at(-1).thread, undefined);
+    assert.equal(remaining[1].text, "SECOND EDIT");
+    assert.equal(remaining[1].id, second.id);
+    await api("cancel", { job: follow.id });
+    await api("deleteTask", { ...queued, job: follow.id, status: "cancelled" });
+    assert.equal((await api("state")).projects[0].jobs.length, 2);
     await api("agent", {
       type: "api",
       name: "parallel",
@@ -453,6 +482,8 @@ test(
   { skip: !process.env.AW_SANDBOX_TEST, timeout: 60000 },
   async (t) => {
     const { provision, cliRun } = await import("./worker.js");
+    const githubState = { projects: [] };
+    const { connectGithub, inheritGithub } = await import("./github.js");
     const cli = { type: "codex", auth: { tokens: { access_token: "sample" } } };
     for (let i = 0; i < 2; i++) {
       const p = { box: "aw-profile-" + process.pid + "-" + i };
@@ -478,8 +509,8 @@ test(
         (line) => lines.push(line),
       );
       assert.deepEqual(lines, ["a\n", "b\n", "test"]);
+      githubState.projects.push(p);
       if (i === 0) {
-        const { connectGithub } = await import("./github.js");
         const before = process.env.GITHUB_TOKEN;
         t.after(() => {
           if (before === undefined) delete process.env.GITHUB_TOKEN;
@@ -489,21 +520,23 @@ test(
         t.mock.method(globalThis, "fetch", async () =>
           Response.json({ login: "test-user" }),
         );
-        await connectGithub(p, { source: "env" });
-        assert.equal(p.githubLogin, "test-user");
-        assert.ok(!JSON.stringify(p).includes("fixture-only"));
-        await docker([
-          "exec",
-          p.box,
-          "sh",
-          "-ec",
-          `
+        await connectGithub(githubState, { source: "env" });
+      } else {
+        await inheritGithub(p, githubState.githubProfile);
+      }
+      assert.equal(p.githubLogin, "test-user");
+      assert.ok(!JSON.stringify(p).includes("fixture-only"));
+      await docker([
+        "exec",
+        p.box,
+        "sh",
+        "-ec",
+        `
           test "$(stat -c %a /dev/shm/aw-gh/hosts.yml)" = 600
           test "$(gh auth token --hostname github.com)" = fixture-only
           printf 'url=https://github.com/test/repo.git\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill | grep -q '^password=fixture-only$'
         `,
-        ]);
-      }
+      ]);
       assert.match(home, /^\/dev\/shm\//);
       await docker(["exec", p.box, "test", "!", "-e", home]);
     }

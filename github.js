@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { run } from "./worker.js";
+import { docker, isolated, run } from "./worker.js";
 
 const setup = readFileSync("github.py", "utf8");
 
@@ -43,23 +43,57 @@ export async function accountFor(token, request = fetch) {
   const user = await response.json().catch(() => null);
   if (!/^[a-zA-Z0-9-]{1,39}$/.test(user?.login || "") || user.login === token)
     throw Error("GitHub не вернул имя пользователя");
-  return user.login;
+  const avatar =
+    typeof user.avatar_url === "string" &&
+    /^https:\/\/avatars\.githubusercontent\.com\/u\/\d+(?:\?[^#]*)?$/.test(
+      user.avatar_url,
+    )
+      ? user.avatar_url
+      : undefined;
+  return { githubLogin: user.login, githubAvatar: avatar };
 }
 
-export async function connectGithub(p, b) {
-  const githubEnv = b.source === "env";
-  const githubKey = githubEnv
-    ? undefined
-    : typeof b.key === "string"
-      ? b.key.trim()
-      : "";
-  const login = await github({ ...p, githubKey, githubEnv });
-  Object.assign(p, { github: true, githubLogin: login, githubEnv, githubKey });
-}
-export async function github(p) {
+function credential(p) {
   const key = p.githubEnv ? process.env.GITHUB_TOKEN?.trim() : p.githubKey;
   if (p.githubEnv && !key) throw Error("GITHUB_TOKEN недоступен на сервере");
-  const login = await accountFor(key);
+  return key;
+}
+
+export async function connectGithub(state, b) {
+  const githubEnv = b.source === "env";
+  const githubKey =
+    !githubEnv && typeof b.key === "string" ? b.key.trim() : undefined;
+  const profile = { githubEnv, githubKey };
+  Object.assign(profile, await accountFor(credential(profile)));
+  state.githubProfile = profile;
+  await Promise.all(state.projects.map((p) => inheritGithub(p, profile)));
+}
+
+export async function inheritGithub(p, profile) {
+  if (!profile) return;
+  // Persist the token only once, in the owner's encrypted profile.
+  Object.defineProperty(p, "githubKey", {
+    value: profile.githubKey,
+    configurable: true,
+    enumerable: false,
+  });
+  Object.assign(p, {
+    github: true,
+    githubLogin: profile.githubLogin,
+    githubAvatar: profile.githubAvatar,
+    githubEnv: profile.githubEnv,
+  });
+  p.githubError = "Подключаем GitHub";
+  try {
+    await github(p);
+  } catch (e) {
+    p.githubError = e.message;
+  }
+}
+
+export async function github(p) {
+  const key = credential(p);
+  const login = p.githubLogin;
   try {
     await run(
       p,
@@ -75,5 +109,39 @@ export async function github(p) {
       "Токен принят. Проверьте, запущен ли контейнер проекта и установлен ли gh.",
     );
   }
-  return login;
+  delete p.githubError;
+}
+
+// Only the short user code leaves the panel. gh stores its profile in tmpfs.
+export function deviceLogin() {
+  const flow = { expires: Date.now() + 900000 };
+  let output = "";
+  docker(
+    [
+      ...isolated,
+      "sh",
+      "-ec",
+      `
+    export GH_CONFIG_DIR=/home/node/gh GH_BROWSER=true
+    timeout 880 gh auth login -h github.com -p https --web </dev/null 2>&1
+    printf '\nAW_TOKEN:'
+    gh auth token --hostname github.com
+  `,
+    ],
+    "",
+    undefined,
+    (chunk) => {
+      output += chunk;
+      flow.code ??= output.match(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/)?.[0];
+    },
+  )
+    .then(() => {
+      const key = output.split("\nAW_TOKEN:")[1]?.trim();
+      if (!key) throw Error();
+      flow.key = key;
+    })
+    .catch(() => {
+      flow.failed = true;
+    });
+  return flow;
 }

@@ -62,8 +62,15 @@ test(
             text: "goal42",
             model: "demo",
             effort: "high",
-            events: ["Корректировка · fix42"],
-            notes: "x".repeat(7000),
+            events: [
+              "Корректировка · fix42",
+              ...Array.from(
+                { length: 4 },
+                (_, i) => "Корректировка · правка " + i + "й".repeat(3500),
+              ),
+              "Корректировка · последняя",
+            ],
+            notes: "x".repeat(7000) + "\nUser correction: fix42",
             answer: "",
             activity: [
               { kind: "message", title: "Сообщение", body: "progress42" },
@@ -131,6 +138,8 @@ test(
       assert.equal(c.reasoning_effort, "high");
       assert.match(c.messages[1].content, /rule42.*progress42.*goal42.*fix42/s);
       assert.doesNotMatch(c.messages[1].content, /junk42/);
+      assert.ok(c.messages[1].content.endsWith(j.events.join("\n")));
+      assert.equal(c.messages[1].content.split("fix42").length, 2);
     }
   },
 );

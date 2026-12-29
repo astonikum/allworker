@@ -8,12 +8,15 @@ test("GitHub verifies identity without requiring classic OAuth scopes", async ()
     assert.equal(url, "https://api.github.com/user");
     assert.equal(opts.redirect, "error");
     assert.equal(opts.headers.Authorization, "Bearer github_pat_synthetic");
-    return Response.json({ login: "example-user" });
+    return Response.json({
+      login: "example-user",
+      avatar_url: "https://avatars.githubusercontent.com/u/42?v=4",
+    });
   };
-  assert.equal(
-    await accountFor("github_pat_synthetic", request),
-    "example-user",
-  );
+  assert.deepEqual(await accountFor("github_pat_synthetic", request), {
+    githubLogin: "example-user",
+    githubAvatar: "https://avatars.githubusercontent.com/u/42?v=4",
+  });
   await assert.rejects(accountFor("token\nvalue", request), /пробелов/);
 });
 

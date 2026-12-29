@@ -1,4 +1,4 @@
-import { github, connectGithub } from "./github.js";
+import { github, connectGithub, inheritGithub, deviceLogin } from "./github.js";
 import { scrub, clipBody } from "./activity.js";
 import { snapshot, review, fingerprint } from "./review.js";
 import { discover, effortsFor, checkEffort } from "./providers.js";
@@ -135,12 +135,16 @@ function setCookie(res, token) {
       (process.env.AW_ORIGIN ? "; Secure" : ""),
   );
 }
+let githubFlow,
+  connectingGithub = false;
 function revoke(id) {
+  if (githubFlow?.session === id) githubFlow = undefined;
   delete sessions[id];
   delete subscriptions[id];
   disconnect(id);
 }
 setInterval(() => {
+  if (githubFlow?.expires <= Date.now()) githubFlow = undefined;
   for (const [ip, entry] of failures)
     if (entry.until <= Date.now()) failures.delete(ip);
   for (const [id, expires] of Object.entries(sessions))
@@ -160,6 +164,22 @@ const str = (v, max = 100) => {
 const stamp = () => Date.now();
 function notice(j, type, fields) {
   (j.notices ??= []).push({ at: stamp(), type, ...fields });
+}
+const linked = projects.filter((p) => p.githubKey || p.githubEnv);
+if (
+  !state.githubProfile &&
+  linked.length &&
+  linked.every(
+    (p) =>
+      p.githubKey === linked[0].githubKey &&
+      p.githubEnv === linked[0].githubEnv,
+  )
+) {
+  const { githubKey, githubEnv, githubLogin } = linked[0];
+  state.githubProfile = { githubKey, githubEnv, githubLogin };
+}
+if (state.githubProfile) {
+  await Promise.all(projects.map((p) => inheritGithub(p, state.githubProfile)));
 }
 for (const p of projects)
   for (const j of p.jobs)
@@ -259,6 +279,7 @@ async function work(p, j, a, config) {
   delete j.blocked;
   delete j.retryAt;
   j.status = "running";
+  j.version = (j.version || 0) + 1;
   j.answer = "";
   if (!reviewing) {
     // Keep the first automatic selection as the goal across fallback attempts.
@@ -337,6 +358,7 @@ async function work(p, j, a, config) {
     }
     if (p.githubKey || p.githubEnv) {
       try {
+        if (p.githubError) throw Error();
         await run(p, ["test", "-s", "/dev/shm/aw-gh/hosts.yml"]);
       } catch {
         await github(p);
@@ -551,6 +573,8 @@ async function action(b) {
       ? { revision, tail }
       : {
           revision,
+          githubLogin: state.githubProfile?.githubLogin,
+          githubAvatar: state.githubProfile?.githubAvatar,
           githubEnvAvailable: Boolean(process.env.GITHUB_TOKEN?.trim()),
           tail,
           projects: projectOrder(projects).map(({ githubKey, jobs, ...p }) => ({
@@ -581,6 +605,17 @@ async function action(b) {
           })),
         };
   }
+  if (b.op === "github") {
+    check(!connectingGithub, "GitHub уже подключается");
+    connectingGithub = true;
+    try {
+      await connectGithub(state, b);
+      githubFlow = undefined;
+      return;
+    } finally {
+      connectingGithub = false;
+    }
+  }
   if (b.op === "project") {
     const id = randomUUID();
     const p = {
@@ -593,6 +628,7 @@ async function action(b) {
     };
     await provision(p);
     projects.unshift(p);
+    await inheritGithub(p, state.githubProfile);
     return { id };
   }
   if (b.op === "agent" || b.op === "previewModels") {
@@ -902,6 +938,7 @@ async function action(b) {
           priority,
         });
         projects.unshift(copy);
+        await inheritGithub(copy, state.githubProfile);
         return { id, thread: task.id };
       } catch (e) {
         await docker(["rm", "-f", copy.box]).catch(() => {});
@@ -952,22 +989,67 @@ async function action(b) {
     );
     return b.op === "files" ? JSON.parse(result) : result;
   }
-  if (b.op === "github") {
-    check(
-      !active.has(p.id) && !resetting.has(p.id),
-      "Дождитесь завершения задачи",
-    );
-    resetting.add(p.id);
-    try {
-      await connectGithub(p, b);
-      return;
-    } finally {
-      resetting.delete(p.id);
-    }
-  }
   const j = p.jobs.find((x) => x.id === b.job);
-  check(j);
+  check(j, "Задача больше не существует");
   check(!resetting.has(p.id), "Контейнер перезапускается");
+  if (b.op === "effort" || b.op === "editTask" || b.op === "deleteTask") {
+    check(
+      b.version === (j.version || 0) && b.status === j.status,
+      "Задача изменилась. Откройте её заново.",
+    );
+    if (b.op === "effort") {
+      const current = agents.find((x) => x.id === (j.author || j.target));
+      check(
+        current &&
+          !j.candidate &&
+          ["running", "queued", "question"].includes(j.status),
+        "Исполнитель изменился",
+      );
+      const level = checkEffort(current, j.usedModel || j.model, str(b.effort));
+      if (
+        level === (j.effort ?? j.usedEffort) &&
+        (j.status !== "running" || level === j.usedEffort)
+      )
+        return;
+      j.effort = level;
+      j.version = (j.version || 0) + 1;
+      if (j.status === "running") {
+        j.status = "queued";
+        j.interruptions = (j.interruptions || 0) + 1;
+        j.preferred = j.author;
+        j.activity.push({
+          kind: "step",
+          at: stamp(),
+          title: "Уровень рассуждений · " + level,
+        });
+        await reset(p, j);
+      }
+      return;
+    }
+    check(
+      j.status === "queued" ||
+        (b.op === "deleteTask" && j.status === "cancelled"),
+      "Задача уже вышла из очереди",
+    );
+    if (b.op === "deleteTask") {
+      p.jobs.splice(p.jobs.indexOf(j), 1);
+      const replies = p.jobs.filter((x) => x.thread === j.id);
+      if (replies.length) {
+        delete replies[0].thread;
+        for (const reply of replies.slice(1)) reply.thread = replies[0].id;
+      }
+      return;
+    }
+    const text = str(b.text, 16000);
+    if (text === j.text) return;
+    j.text = text;
+    j.version = (j.version || 0) + 1;
+    // A pending review only covers the previous request.
+    delete j.candidate;
+    delete j.fingerprint;
+    delete j.verdict;
+    return;
+  }
   if (
     b.op === "correct" &&
     ["running", "question", "queued"].includes(j.status)
@@ -980,7 +1062,8 @@ async function action(b) {
       "Текущая задача изменилась",
     );
     const message = str(b.text, 4000);
-    j.notes += "\n" + j.answer + "\nUser correction: " + message;
+    if (j.answer) j.notes += "\n" + j.answer;
+    j.version = (j.version || 0) + 1;
     j.events.push("Корректировка · " + message);
     j.activity?.push({
       at: stamp(),
@@ -1107,7 +1190,7 @@ async function handle(req, res) {
     check(site && (!req.headers.origin || req.headers.origin === site));
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; connect-src 'self' ${site.replace(/^http/, "ws")}; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'`,
+      `default-src 'self'; connect-src 'self' ${site.replace(/^http/, "ws")}; style-src 'self' 'unsafe-inline'; img-src 'self' blob: https://avatars.githubusercontent.com; media-src blob:; frame-ancestors 'none'; base-uri 'none'`,
     );
     if (Object.hasOwn(assets, req.url)) {
       const f = assets[req.url];
@@ -1189,6 +1272,26 @@ async function handle(req, res) {
       persist();
       setCookie(res, "");
       return res.end("{}");
+    }
+    if (b.op === "githubDevice") {
+      if (
+        b.start &&
+        (!githubFlow || githubFlow.failed || githubFlow.expires <= Date.now())
+      ) {
+        githubFlow = deviceLogin();
+        githubFlow.session = id;
+      }
+      check(githubFlow?.session === id, "Откройте вход в GitHub повторно");
+      check(
+        !githubFlow.failed && githubFlow.expires > Date.now(),
+        "Вход в GitHub не завершён. Повторите попытку.",
+      );
+      if (!githubFlow.key)
+        return res.end(JSON.stringify({ code: githubFlow.code }));
+      b.op = "github";
+      b.source = "manual";
+      b.key = githubFlow.key;
+      githubFlow = undefined;
     }
     if (b.op === "signals") {
       const after = Number.isSafeInteger(b.after) ? b.after : Date.now();
