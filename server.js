@@ -1072,13 +1072,25 @@ function clientScript(file) {
   }
   return Buffer.from(`const glyphs = ${JSON.stringify(glyphs)};\n${script}`);
 }
-const staticFiles = new Map(
-  Object.entries(assets).map(([url, file]) => {
-    const data = url === "/app.js" ? clientScript(file) : readFileSync(file);
-    const gzip = file.endsWith("woff2") ? null : gzipSync(data, { level: 4 });
-    return [url, { data, gzip }];
-  }),
-);
+function readAssets() {
+  return new Map(
+    Object.entries(assets).map(([url, file]) => {
+      const data = url === "/app.js" ? clientScript(file) : readFileSync(file);
+      const gzip = file.endsWith("woff2") ? null : gzipSync(data, { level: 4 });
+      return [url, { data, gzip }];
+    }),
+  );
+}
+let staticFiles = readAssets();
+process.on("SIGHUP", () => {
+  try {
+    staticFiles = readAssets();
+  } catch {
+    console.error(
+      "Не удалось обновить интерфейс. Оставлена предыдущая версия.",
+    );
+  }
+});
 function origin(req) {
   const host = req.headers[":authority"] ?? req.headers.host;
   if (

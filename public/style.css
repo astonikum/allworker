@@ -320,8 +320,11 @@ article,
 .feed {
   flex: 1;
 }
+.feed article {
+  padding-block: 12px 0;
+}
 .feed section {
-  padding: 0 0 28px;
+  padding: 0 0 12px;
   overflow-wrap: anywhere;
 }
 .feed section header {
@@ -347,8 +350,9 @@ pre {
   overflow-wrap: anywhere;
 }
 .user {
+  display: flow-root;
   background: var(--tint);
-  padding: 13px 18px;
+  padding: 10px 14px;
   border-radius: 18px 18px 4px 18px;
   max-width: 84%;
   width: fit-content;
@@ -388,8 +392,10 @@ pre {
   background: #10583d;
 }
 .right {
-  text-align: right;
-  margin: 6px 3px 12px;
+  float: right;
+  margin: 3px 0 0 12px;
+  font-size: 12px;
+  color: var(--muted);
 }
 .bot {
   width: 32px;
@@ -1244,7 +1250,7 @@ dialog [role="alert"] {
   text-overflow: ellipsis;
 }
 .meta {
-  margin-left: 42px;
+  gap: 5px 10px;
 }
 .hint {
   font-size: 13px;
@@ -1261,9 +1267,6 @@ dialog [role="alert"] {
   .connection .line {
     gap: 4px;
   }
-  .meta {
-    margin-left: 0;
-  }
   #model {
     max-width: min(154px, 40vw);
   }
@@ -1271,29 +1274,42 @@ dialog [role="alert"] {
     max-width: 88px;
   }
 }
-@container (max-width: 485px) {
-  .input footer:has(.reasoning:not([hidden])) {
-    display: grid;
-    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto 40px;
+@container (max-width: 560px) {
+  .input footer {
+    flex-wrap: nowrap;
+    gap: 2px;
   }
-  .input footer:has(.reasoning:not([hidden])) [data-op="upload"] {
-    grid-row: 2;
-    justify-self: start;
+  .input footer button:not([data-op="send"]) {
+    padding: 8px 5px;
   }
-  .input footer:has(.reasoning:not([hidden])) #model {
-    max-width: 100%;
+  .input footer .picker,
+  .input footer #model {
+    flex: 1 1 0;
     min-width: 0;
   }
-  .picker {
-    min-width: 0;
+  .input footer #model {
+    flex-grow: 1.35;
+  }
+  .input footer .grow {
+    display: none;
   }
   .picker select {
-    max-width: 85px;
+    max-width: 100%;
     min-width: 0;
+    width: 100%;
   }
-  .reasoning {
-    grid-column: span 2;
-    justify-self: end;
+}
+@container (max-width: 410px) {
+  .input footer:has(.reasoning:not([hidden])) select {
+    appearance: none;
+    padding: 8px 3px;
+    background: var(--bg);
+    border-radius: 6px;
+    text-align: center;
+    font-size: 12px;
+  }
+  .input footer:has(.reasoning:not([hidden])) .picker svg {
+    display: none;
   }
 }
 @media (max-width: 520px) {
@@ -1341,7 +1357,7 @@ dialog [role="alert"] {
   width: fit-content;
 }
 .activity ol {
-  margin: 12px 0 0;
+  margin: 0;
   padding: 0;
 }
 .activity li {
@@ -1349,7 +1365,7 @@ dialog [role="alert"] {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr);
   gap: 10px;
-  padding: 0 0 14px;
+  padding: 0 0 9px;
 }
 .activity li:not(:last-child)::after {
   content: "";
@@ -1386,7 +1402,7 @@ dialog [role="alert"] {
 }
 .notices,
 .answer.problem:not(:empty) {
-  margin: 12px 0 12px 42px;
+  margin: 6px 0 0 42px;
   padding: 3px 14px;
   font-size: 13px;
   color: var(--warning);
@@ -1398,7 +1414,6 @@ dialog [role="alert"] {
 }
 .notices details {
   margin: 0;
-  padding-block: 9px;
   white-space: normal;
 }
 .notices :is(.facts, .stamp, .stamp b, details, .count),
@@ -1415,7 +1430,7 @@ dialog [role="alert"] {
   grid-template-columns: 18px minmax(0, 1fr);
   align-items: start;
   gap: 10px;
-  padding-block: 10px;
+  padding-block: 7px;
 }
 .notice-title {
   display: flex;
@@ -1433,8 +1448,7 @@ dialog [role="alert"] {
 .notice .cause {
   margin-top: 5px;
 }
-.notice + .notice,
-.notices details + .notice {
+.notices details > .notice {
   border-top: 1px solid color-mix(in srgb, var(--warning) 20%, transparent);
 }
 @media (max-width: 760px) {
@@ -1935,7 +1949,7 @@ dialog:has(#default-picker) header {
   top: 0;
   background: var(--surface);
   z-index: 1;
-  padding-block: 6px 10px;
+  padding-block: 6px;
 }
 .job-top .user,
 .latest {
@@ -1943,12 +1957,9 @@ dialog:has(#default-picker) header {
   overflow: auto;
   scrollbar-width: thin;
 }
-.job-top .right {
-  margin-bottom: 0;
-}
 .latest:not(:empty) {
-  margin-top: 10px;
-  padding: 9px 14px;
+  margin-top: 4px;
+  padding: 8px 12px;
   font-size: 14px;
   white-space: pre-wrap;
   line-height: 1.5;
@@ -1976,9 +1987,9 @@ dialog:has(#default-picker) header {
     max-height: 120px;
   }
 }
-@container (width < 490px) {
+@container (width < 660px) {
   .feed section header {
-    gap: 6px;
+    gap: 2px 6px;
   }
   .feed section header b {
     max-width: 45%;
@@ -1988,14 +1999,53 @@ dialog:has(#default-picker) header {
   }
   .history-toggle {
     order: 1;
-    padding: 5px 0;
+    padding: 5px 10px;
   }
   .job-top .meta {
-    margin-left: 0;
+    order: 2;
+    flex: 1;
+    justify-content: end;
+    font-size: 12px;
   }
 }
-.notices .notice + details {
-  border-top: 1px solid color-mix(in srgb, var(--warning) 20%, transparent);
+.notices summary,
+.events-total {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.events-total {
+  gap: 4px;
+}
+.events-total svg {
+  width: 15px;
+}
+.notices summary::-webkit-details-marker {
+  display: none;
+}
+.notices summary .notice {
+  flex: 1;
+  min-width: 0;
+}
+.notices details[open] .events-total svg {
+  transform: rotate(90deg);
+}
+@container (width > 640px) {
+  .notice > div {
+    display: flex;
+    align-items: center;
+    gap: 6px 14px;
+    flex-wrap: wrap;
+  }
+  .notice .facts {
+    margin: 0;
+  }
+  .notice .cause {
+    flex-basis: 100%;
+  }
+}
+.answer:empty {
+  display: none;
 }
 .dot,
 .availability.running::before {
@@ -2025,18 +2075,4 @@ dialog:has(#default-picker) header {
 .earlier button {
   margin: auto;
   color: var(--blue);
-}
-@container (max-width: 485px) {
-  .input footer:has(.reasoning[hidden]) {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto auto;
-    gap: 2px;
-  }
-  .input footer:has(.reasoning[hidden]) .grow {
-    display: none;
-  }
-  .input footer:has(.reasoning[hidden]) #model {
-    max-width: 100%;
-    min-width: 0;
-  }
 }

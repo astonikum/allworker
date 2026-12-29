@@ -660,8 +660,10 @@ async function togglePush() {
 navigator.serviceWorker?.addEventListener("message", ({ data }) => {
   if (data?.task) {
     location.hash = "task=" + encodeURIComponent(data.task);
-    sync(true).catch(warn);
   }
+});
+window.addEventListener("hashchange", () => {
+  if (location.hash.startsWith("#task=")) sync(true).catch(warn);
 });
 const pending = (j) => ["running", "question", "queued"].includes(j.status);
 const timeFormat = new Intl.DateTimeFormat("ru", {
@@ -1466,7 +1468,7 @@ function historyRows(id, list) {
   if (list.length) historyStart.set(id, start);
   return (
     (start
-      ? `<li class="earlier">${button("earlier", "chevrons-up", "Показать ещё", "Предыдущие события", id, start)}</li>`
+      ? `<li class="earlier">${button("olderEvents", "chevrons-up", "Показать ещё", "Предыдущие события", id, start)}</li>`
       : "") + list.slice(start).map(eventRow).join("")
   );
 }
@@ -1594,16 +1596,15 @@ function notices(j) {
   const wait = j.status === "queued" && (j.quotaWait || j.blocked);
   if (!rows.length && !wait) return "";
   const previous = wait ? rows : rows.slice(0, -1);
-  return `<div class="notices" role="status">
-    ${!wait ? alertRow(rows.at(-1)) : ""}
-    ${wait ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : j.blocked === "incompatible" ? "Нет подходящей модели" : j.blocked === "paused" ? "Нет активных исполнителей" : j.blocked === "quota" ? "Ожидаем доступную квоту" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>` : ""}
-    ${previous.length ? `<details><summary>Предыдущие события${counter(previous.length)}</summary>${previous.map(alertRow).join("")}</details>` : ""}
-  </div>`;
+  const current = wait
+    ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : j.blocked === "incompatible" ? "Нет подходящей модели" : j.blocked === "paused" ? "Нет активных исполнителей" : j.blocked === "quota" ? "Ожидаем доступную квоту" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>`
+    : alertRow(rows.at(-1));
+  return `<div class="notices" role="status">${previous.length ? `<details><summary>${current}<span class="events-total" title="Предыдущие события">${icon("chevron-right")}${counter(previous.length)}<span class="sr">Предыдущие события</span></span></summary>${previous.map(alertRow).join("")}</details>` : current}</div>`;
 }
 function message(j) {
   const a = agent(j.reviewing ? j.reviewer : j.author || j.worker);
   const prompts = [
-    `<div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>`,
+    `<div class="user">${esc(j.text)}${media(j.text)}<time class="right">${time(j.time)}</time></div>`,
     ...j.events
       .filter((x) => x.startsWith("Корректировка"))
       .map((x) => {
@@ -1614,8 +1615,7 @@ function message(j) {
   const rows = timeline.get(j.id);
   return `<section id="j${j.id}">${prompts.slice(0, -1).join("")}
  <div class="job-top">${prompts.at(-1)}
- <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.count == null ? "" : `<button type="button" class="history-toggle" data-op="history" data-id="${j.id}" aria-expanded="${isOpen(j)}">${icon("chevron-right")}Ход работы${counter(Math.max(j.count, rows?.length || 0))}</button>`}${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
- <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div>
+ <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small> <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div><div class="grow"></div>${j.count == null ? "" : `<button type="button" class="history-toggle" data-op="history" data-id="${j.id}" aria-expanded="${isOpen(j)}">${icon("chevron-right")}Ход работы${counter(Math.max(j.count, rows?.length || 0))}</button>`}${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
  ${j.status === "running" ? `<div class="latest">${esc(latestMessage(rows))}</div>` : ""}
  </div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
@@ -1747,7 +1747,7 @@ async function click(op, id) {
       await togglePush();
       render();
       return;
-    case "earlier": {
+    case "olderEvents": {
       const ol = $("#j" + id + " .activity ol");
       const height = ol.scrollHeight;
       historyStart.set(id, Math.max(0, historyStart.get(id) - 160));
