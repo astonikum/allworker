@@ -1918,3 +1918,125 @@ dialog:has(#default-picker) header {
 #quota .metric b {
   font-size: 14px;
 }
+
+@media (min-width: 761px) {
+  .feed article,
+  .compose {
+    width: min(100%, 1220px);
+    padding-inline: clamp(20px, 2vw, 34px);
+  }
+}
+.feed {
+  container-type: size;
+  isolation: isolate;
+}
+.job-top {
+  position: sticky;
+  top: 0;
+  background: var(--surface);
+  z-index: 1;
+  padding-block: 6px 10px;
+}
+.job-top .user,
+.latest {
+  max-height: 18cqh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.job-top .right {
+  margin-bottom: 0;
+}
+.latest:not(:empty) {
+  margin-top: 10px;
+  padding: 9px 14px;
+  font-size: 14px;
+  white-space: pre-wrap;
+  line-height: 1.5;
+  color: var(--speech);
+  background: var(--sky);
+  border-radius: 0 12px 12px 12px;
+}
+.history-toggle {
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.history-toggle[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+.activity summary[hidden] {
+  display: none;
+}
+@container (height < 420px) {
+  .job-top {
+    position: static;
+  }
+  .job-top .user,
+  .latest {
+    max-height: 120px;
+  }
+}
+@container (width < 490px) {
+  .feed section header {
+    gap: 6px;
+  }
+  .feed section header b {
+    max-width: 45%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .history-toggle {
+    order: 1;
+    padding: 5px 0;
+  }
+  .job-top .meta {
+    margin-left: 0;
+  }
+}
+.notices .notice + details {
+  border-top: 1px solid color-mix(in srgb, var(--warning) 20%, transparent);
+}
+.dot,
+.availability.running::before {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  background: none;
+  color: var(--blue);
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .running .lucide-loader,
+  .availability.running::before,
+  .dot {
+    animation: spin 1.15s linear infinite;
+  }
+}
+.activity li.earlier {
+  display: block;
+}
+.earlier button {
+  margin: auto;
+  color: var(--blue);
+}
+@container (max-width: 485px) {
+  .input footer:has(.reasoning[hidden]) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto auto;
+    gap: 2px;
+  }
+  .input footer:has(.reasoning[hidden]) .grow {
+    display: none;
+  }
+  .input footer:has(.reasoning[hidden]) #model {
+    max-width: 100%;
+    min-width: 0;
+  }
+}

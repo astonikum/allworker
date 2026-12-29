@@ -119,19 +119,55 @@ test(
     assert.match(error.message, /403/);
     assert.equal((await send({ op: "state" }))[0], 200);
     assert.ok(!("sessions" in state));
+    const [pushStatus, push] = await send({ op: "push" });
+    assert.equal(pushStatus, 200);
+    assert.ok(push.publicKey);
+    assert.equal(push.enabled, false);
+    const subscription = {
+      endpoint: "https://fcm.googleapis.com/fcm/send/testing",
+      keys: {
+        auth: Buffer.alloc(16, 1).toString("base64url"),
+        p256dh: push.publicKey,
+      },
+    };
+    for (const endpoint of [
+      "https://localhost/",
+      "https://fcm.googleapis.com.evil.example/",
+      "http://fcm.googleapis.com/",
+    ]) {
+      assert.equal(
+        (
+          await send({
+            op: "push",
+            subscription: { ...subscription, endpoint },
+          })
+        )[0],
+        400,
+      );
+    }
+    assert.equal((await send({ op: "push", subscription }))[1].enabled, true);
+    assert.ok(
+      !JSON.stringify(await send({ op: "state" })).includes(
+        "fcm.googleapis.com",
+      ),
+    );
     const first = cookie;
     await stop();
     await start();
     assert.equal((await send({ op: "state" }))[0], 200);
+    assert.equal((await send({ op: "push" }))[1].enabled, true);
     cookie = "";
     await send(login);
+    assert.equal((await send({ op: "push" }))[1].enabled, false);
     const second = cookie;
     assert.notEqual(first, second);
+    await send({ op: "push", subscription });
     await send({ op: "logout" });
     cookie = first;
     assert.equal((await send({ op: "state" }))[0], 200);
     await stop();
     const db = storage(dir, key);
+    assert.deepEqual(db.state.subscriptions, {});
     assert.ok(!JSON.stringify(db.state).includes(first.split("=")[1]));
     assert.equal(Object.keys(db.state.sessions).length, 1);
     db.state.sessions[Object.keys(db.state.sessions)[0]] = Date.now() - 1;

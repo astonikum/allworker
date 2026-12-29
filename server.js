@@ -5,6 +5,11 @@ import { discover, effortsFor, checkEffort } from "./providers.js";
 import { terminals, prepareLogin } from "./terminal.js";
 import { icons } from "lucide";
 import http from "node:http";
+import {
+  generateVAPIDKeys,
+  generateRequestDetails,
+  sendNotification,
+} from "web-push";
 import { gzipSync } from "node:zlib";
 import http2 from "node:http2";
 import { storage } from "./storage.js";
@@ -70,8 +75,45 @@ const owner = hash(
 if (state.owner !== owner) {
   state.owner = owner;
   state.sessions = {};
+  delete state.subscriptions;
 }
 const sessions = state.sessions;
+const subscriptions = (state.subscriptions ??= {});
+const vapidDetails = {
+  subject: process.env.AW_ORIGIN || "https://github.com/astonikum/allworker",
+  ...(state.vapid ??= generateVAPIDKeys()),
+};
+function notify(p, j) {
+  const title = {
+    done: "Задача завершена",
+    failed: "Ошибка задачи",
+    question: "Нужен ответ",
+  }[j.status];
+  if (!title) return;
+  j.signalAt = Date.now();
+  const payload = JSON.stringify({
+    title,
+    project: p.name,
+    task: j.thread || j.id,
+  });
+  for (const [id, subscription] of Object.entries(subscriptions)) {
+    if (!(sessions[id] > Date.now())) continue;
+    sendNotification(subscription, payload, {
+      vapidDetails,
+      timeout: 10000,
+      TTL: 3600,
+    }).catch((e) => {
+      if (
+        [404, 410].includes(e.statusCode) &&
+        subscriptions[id] === subscription
+      ) {
+        delete subscriptions[id];
+        persist();
+      } else
+        console.error("Ошибка доставки уведомления", e.statusCode || "network");
+    });
+  }
+}
 const lifetime = 30 * 86400;
 const cookie = process.env.AW_ORIGIN ? "__Host-aw=" : "aw=";
 function session(req) {
@@ -95,6 +137,7 @@ function setCookie(res, token) {
 }
 function revoke(id) {
   delete sessions[id];
+  delete subscriptions[id];
   disconnect(id);
 }
 setInterval(() => {
@@ -128,11 +171,24 @@ for (const p of projects)
         name: agents.find((a) => a.id === j.worker)?.name || j.agent,
       });
     } else if (j.status === "running") {
-      delete j.candidate;
-      j.status = "failed";
-      j.answer = "Сервер перезапущен. Проверьте изменения перед повтором.";
+      void recover(p, j);
     }
 save();
+async function recover(p, j) {
+  // A CLI can outlive the panel. Stop the old writer before requeueing.
+  try {
+    await reset(p, j);
+  } catch {
+    return; // reset persisted the failure
+  }
+  if (!j.candidate) {
+    j.preferred = j.author;
+    j.interruptions = (j.interruptions || 0) + 1;
+  }
+  j.status = "queued";
+  j.restarted = true;
+  save();
+}
 const refreshing = new Map();
 function refreshCodex(a) {
   if (refreshing.has(a)) return refreshing.get(a);
@@ -189,14 +245,15 @@ async function work(p, j, a, config) {
       effort,
       limited: Boolean(j.quotaWait || from?.until > stamp()),
     });
-  } else if (j.quotaWait || j.retryAt) {
-    notice(j, "resume", {
+  } else if (j.quotaWait || j.retryAt || j.restarted) {
+    notice(j, j.restarted ? "restart" : "resume", {
       name: a.name,
       model,
       effort,
       limited: Boolean(j.quotaWait),
     });
   }
+  delete j.restarted;
   delete j.quotaWait;
   delete j.waitUntil;
   delete j.blocked;
@@ -401,6 +458,7 @@ async function work(p, j, a, config) {
     if (a.type === "codex" && !ctrl.signal.aborted && !j.retryAt) {
       refreshCodex(a);
     }
+    if (!ctrl.signal.aborted) notify(p, j);
     save();
   }
 }
@@ -458,6 +516,7 @@ async function reset(p, j) {
   } catch (e) {
     j.status = "failed";
     j.answer = e.message;
+    notify(p, j);
     save();
     throw e;
   } finally {
@@ -984,6 +1043,10 @@ const assets = {
   "/xterm.css": "node_modules/@xterm/xterm/css/xterm.css",
   "/fit.js": "node_modules/@xterm/addon-fit/lib/addon-fit.js",
   "/app.js": "public/app.js",
+  "/logo.png": "public/logo.png",
+  "/favicon.ico": "public/logo.png",
+  "/sw.js": "public/sw.js",
+  "/manifest.webmanifest": "public/manifest.webmanifest",
   "/style.css": "public/style.css",
 };
 for (const l of ["latin", "cyrillic"])
@@ -1040,6 +1103,8 @@ async function handle(req, res) {
         "Content-Type",
         {
           js: "text/javascript",
+          png: "image/png",
+          webmanifest: "application/manifest+json",
           html: "text/html",
           css: "text/css",
           woff2: "font/woff2",
@@ -1112,6 +1177,63 @@ async function handle(req, res) {
       persist();
       setCookie(res, "");
       return res.end("{}");
+    }
+    if (b.op === "signals") {
+      const after = Number.isSafeInteger(b.after) ? b.after : Date.now();
+      const events = projects.flatMap((p) =>
+        p.jobs
+          .filter(
+            (j) =>
+              j.signalAt > after &&
+              ["done", "failed", "question"].includes(j.status),
+          )
+          .map((j) => ({
+            task: j.thread || j.id,
+            status: j.status,
+            project: p.name,
+            at: j.signalAt,
+          })),
+      );
+      return res.end(JSON.stringify({ now: Date.now(), events }));
+    }
+    if (b.op === "push") {
+      if (b.subscription === null) delete subscriptions[id];
+      else if (b.subscription) {
+        const { endpoint, keys } = b.subscription;
+        const url = new URL(str(endpoint, 4096));
+        check(
+          url.protocol === "https:" &&
+            !url.port &&
+            !url.username &&
+            !url.password &&
+            [
+              "fcm.googleapis.com",
+              "updates.push.services.mozilla.com",
+              "web.push.apple.com",
+              "wns.windows.com",
+            ].some(
+              (host) =>
+                url.hostname === host || url.hostname.endsWith("." + host),
+            ),
+          "Служба уведомлений не поддерживается",
+        );
+        const subscription = {
+          endpoint: url.href,
+          keys: { auth: str(keys.auth, 64), p256dh: str(keys.p256dh, 128) },
+        };
+        generateRequestDetails(subscription, "test", { vapidDetails });
+        for (const key in subscriptions)
+          if (subscriptions[key].endpoint === url.href)
+            delete subscriptions[key];
+        subscriptions[id] = subscription;
+      }
+      if (b.subscription !== undefined) persist();
+      return res.end(
+        JSON.stringify({
+          publicKey: vapidDetails.publicKey,
+          enabled: !!subscriptions[id],
+        }),
+      );
     }
     if (b.op === "prepareLogin") {
       if (agents.some((a) => a.type !== "api")) prepareLogin();

@@ -14,17 +14,19 @@ test(
   { skip: !process.env.AW_SANDBOX_TEST, timeout: 90000 },
   async (t) => {
     const dir = mkdtempSync(tmpdir() + "/aw-");
-    const proc = spawn(process.execPath, ["server.js"], {
-      env: {
-        ...process.env,
-        AW_USER: "test-owner",
-        GITHUB_TOKEN: "synthetic-panel-value",
-        PORT: "4399",
-        AW_DATA: dir,
-        AW_PASSWORD: "test",
-        AW_MASTER_KEY: "ef".repeat(32),
-      },
-    });
+    const start = () =>
+      spawn(process.execPath, ["server.js"], {
+        env: {
+          ...process.env,
+          AW_USER: "test-owner",
+          GITHUB_TOKEN: "synthetic-panel-value",
+          PORT: "4399",
+          AW_DATA: dir,
+          AW_PASSWORD: "test",
+          AW_MASTER_KEY: "ef".repeat(32),
+        },
+      });
+    let proc = start();
     proc.stderr.pipe(process.stderr);
     t.after(() => {
       proc.kill();
@@ -224,6 +226,19 @@ test(
     });
     assert.ok(tail.rows.some((r) => r.title.includes("available")));
     assert.equal(first.activity, undefined);
+    seen = false;
+    proc.kill();
+    await once(proc, "exit");
+    proc = start();
+    proc.stderr.pipe(process.stderr);
+    await once(proc.stdout, "data");
+    const afterRestart = await until(() => seen);
+    const [resumed, next] = afterRestart.projects[0].jobs;
+    assert.equal(resumed.id, first.id);
+    assert.equal(resumed.status, "running");
+    assert.equal(resumed.attempts - resumed.interruptions, 1);
+    assert.equal(resumed.notices.at(-1).type, "restart");
+    assert.equal(next.status, "queued");
     await api("agent", {
       type: "api",
       name: "parallel",
@@ -425,6 +440,11 @@ test(
     assert.equal(final.answer, "recovered");
     assert.equal(final.retryAt, undefined);
     assert.equal(outages, 2);
+    const signals = await api("signals", { after: 0 });
+    assert.ok(
+      signals.events.some((e) => e.task === job.id && e.status === "done"),
+    );
+    assert.deepEqual((await api("signals", { after: signals.now })).events, []);
   },
 );
 

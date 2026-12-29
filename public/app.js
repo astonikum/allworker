@@ -44,7 +44,7 @@ window.addEventListener("storage", (e) => {
 applyTheme();
 
 const brand =
-  '<strong class="brand"><svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M1 22 11 4h7L5 28zm8 6L22 4l4 7-9 17zm12 0 7-13 4 7-3 6z"/></svg>Allworker</strong>';
+  '<strong class="brand"><img src="/logo.png" width="32" height="32" alt="">Allworker</strong>';
 // The UUID already contains random bytes. Reuse them so every client draws the same face.
 function avatar(a) {
   if (!a) return icon("bot");
@@ -454,8 +454,10 @@ async function api(op, b = {}, withState = false) {
     }
   }
   if (r.status === 401) {
+    localStorage.removeItem("push");
     browser.close();
-    login((await r.json()).named);
+    if (isAndroid) prompt("aw:login");
+    else login((await r.json()).named);
     throw Error(
       op === "login" ? "Неверное имя или пароль" : "Войдите в Allworker",
     );
@@ -557,6 +559,110 @@ function login(named) {
     );
 }
 const agent = (id) => state.agents.find((a) => a.id === id);
+const isAndroid = navigator.userAgent.endsWith(" Allworker/1");
+let androidPush = isAndroid && prompt("aw:enabled") === "true";
+let audioContext;
+function unlockSound() {
+  if (!window.AudioContext || localStorage.getItem("mute")) return;
+  audioContext ??= new AudioContext();
+  if (audioContext.state === "suspended") audioContext.resume().catch(() => {});
+}
+document.addEventListener("pointerdown", unlockSound);
+document.addEventListener("keydown", unlockSound);
+function chime(status) {
+  const ctx = audioContext;
+  if (!ctx || ctx.state !== "running" || localStorage.getItem("mute")) return;
+  const tone = ctx.createOscillator(),
+    gain = ctx.createGain(),
+    now = ctx.currentTime;
+  tone.frequency.setValueAtTime(status === "failed" ? 410 : 590, now);
+  tone.frequency.exponentialRampToValueAtTime(
+    status === "done" ? 880 : status === "failed" ? 275 : 740,
+    now + 0.12,
+  );
+  gain.gain.setValueAtTime(0, now);
+  gain.gain.linearRampToValueAtTime(0.055, now + 0.018);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.32);
+  tone.connect(gain).connect(ctx.destination);
+  tone.start(now);
+  tone.stop(now + 0.34);
+}
+function updateState(next) {
+  const before = new Map(
+    state.projects.flatMap((x) => x.jobs.map((j) => [j.id, j.status])),
+  );
+  state = next;
+  if (document.hidden || !document.hasFocus()) return;
+  for (const x of next.projects)
+    for (const j of x.jobs) {
+      if (
+        ["done", "failed", "question"].includes(j.status) &&
+        before.has(j.id) &&
+        before.get(j.id) !== j.status
+      )
+        return chime(j.status);
+    }
+}
+function signals() {
+  const muted = localStorage.getItem("mute");
+  const push = isAndroid
+    ? androidPush
+    : localStorage.getItem("push") &&
+      window.Notification?.permission === "granted";
+  return (
+    button(
+      "sound",
+      muted ? "volume-x" : "volume-2",
+      "",
+      muted ? "Включить звуки" : "Выключить звуки",
+    ) +
+    button(
+      "push",
+      push ? "bell-ring" : "bell-off",
+      "",
+      push ? "Отключить уведомления" : "Включить уведомления",
+    )
+  );
+}
+async function togglePush() {
+  if (isAndroid) {
+    androidPush = prompt("aw:toggle") === "true";
+    return;
+  }
+  if (!navigator.serviceWorker || !window.PushManager || !window.Notification)
+    throw Error(
+      "Браузер не поддерживает Push. Откройте панель по HTTPS или с домашнего экрана.",
+    );
+  if ((await Notification.requestPermission()) !== "granted")
+    throw Error("Разрешите уведомления в настройках сайта");
+  await navigator.serviceWorker.register("/sw.js");
+  const { pushManager } = await navigator.serviceWorker.ready;
+  const old = await pushManager.getSubscription();
+  if (localStorage.getItem("push")) {
+    await api("push", { subscription: null });
+    localStorage.removeItem("push");
+    await old?.unsubscribe();
+  } else {
+    const { publicKey } = await api("push");
+    const key = Uint8Array.from(
+      atob(publicKey.replaceAll("-", "+").replaceAll("_", "/") + "="),
+      (c) => c.charCodeAt(0),
+    );
+    if (old) await old.unsubscribe();
+    const subscription = await pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: key,
+    });
+    await api("push", { subscription });
+    localStorage.setItem("push", "on");
+  }
+}
+navigator.serviceWorker?.addEventListener("message", ({ data }) => {
+  if (data?.task) {
+    location.hash = "task=" + encodeURIComponent(data.task);
+    sync(true).catch(warn);
+  }
+});
 const pending = (j) => ["running", "question", "queued"].includes(j.status);
 const timeFormat = new Intl.DateTimeFormat("ru", {
   hour: "2-digit",
@@ -602,12 +708,12 @@ async function sync(force = false) {
     )
       return;
   }
-  if (next.projects) state = next;
+  if (next.projects) updateState(next);
   render(force);
 }
 function applyState(next) {
   syncId++;
-  if (!state.revision || next.revision >= state.revision) state = next;
+  if (!state.revision || next.revision >= state.revision) updateState(next);
   render();
 }
 function render(force = true) {
@@ -617,6 +723,19 @@ function render(force = true) {
     if (saved) [panes, selected] = JSON.parse(saved);
   }
   p = state.projects.find((x) => x.id === prev) || state.projects[0];
+  if (
+    location.hash.startsWith("#task=") &&
+    !recording &&
+    !sending &&
+    !modal.open
+  ) {
+    const id = location.hash.slice(6);
+    if (owner(id)) {
+      selectChat([id], id);
+      view = "chat";
+      history.replaceState(null, "", "/");
+    }
+  }
   if (!p && view === "chat") view = "projects";
   panes = panes.filter((id) => owner(id) && root(owner(id)) === root(p));
   if (!panes.includes(selected)) selected = panes[0] || "";
@@ -634,6 +753,9 @@ function render(force = true) {
     warn(Error("Задача изменилась. Выберите режим отправки заново."));
     mode = "expired";
   }
+  const openNotices = [
+    ...document.querySelectorAll(".notices details[open]"),
+  ].map((el) => el.closest("section").id);
   const scrolls = new Map(
     [...document.querySelectorAll(".activity[open]")].map((el) => {
       const list = el.querySelector("ol");
@@ -669,12 +791,16 @@ function render(force = true) {
        `<button data-op="open" data-id="${x.id}" class="${root(p) === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${group(x).some((y) => y.jobs.some((j) => j.status === "running")) ? '<b class="dot"></b>' : ""}</button>`,
    )
    .join("")}</section>
- <footer>${icon("hard-drive")}<span>Личный сервер</span>${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
+ <footer>${signals()}${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
   if (gridTop && $(".agent-grid")) $(".agent-grid").scrollTop = gridTop;
   $("nav section").scrollTop = projectsTop;
   main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(root(p).name)}</h1>${button("manage", "settings-2", "", "Настройки проекта", root(p).id)}${button("routing", "workflow", "", "Маршрутизация", root(p).id)}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
+    for (const id of openNotices) {
+      const history = $("#" + id + " .notices details");
+      if (history) history.open = true;
+    }
     for (const el of document.querySelectorAll(".activity[open]")) {
       const list = el.querySelector("ol");
       const pos = scrolls.get(el.dataset.job);
@@ -1329,6 +1455,21 @@ function eventRow(row) {
     }[row.kind] || "circle";
   return `<li class="${esc(row.kind || "step")}${row.title === "Корректировка" ? " edit" : / · лимит до |^Повтор через /.test(row.title) ? " problem" : ""}">${icon(symbol)}<div><div class="event-title">${eventTitle(row.title)}${row.at ? `<time>${eventTime.format(row.at)}</time>` : ""}</div>${eventBody(row)}</div></li>`;
 }
+const isOpen = (j) => expanded.get(j.id) ?? j.status === "running";
+const latestMessage = (rows) =>
+  rows?.findLast(
+    (r) => r.kind === "message" && r.title !== "Корректировка" && r.body,
+  )?.body || "";
+const historyStart = new Map();
+function historyRows(id, list) {
+  const start = historyStart.get(id) ?? Math.max(0, list.length - 160);
+  if (list.length) historyStart.set(id, start);
+  return (
+    (start
+      ? `<li class="earlier">${button("earlier", "chevrons-up", "Показать ещё", "Предыдущие события", id, start)}</li>`
+      : "") + list.slice(start).map(eventRow).join("")
+  );
+}
 function activity(j) {
   if (j.count == null) {
     const events = j.events.filter((e) => !e.startsWith("Корректировка"));
@@ -1336,9 +1477,9 @@ function activity(j) {
       ? `<details><summary>Ход работы${counter(events.length)}</summary>${events.map(eventTitle).join("\n")}</details>`
       : "";
   }
-  const open = expanded.get(j.id) ?? j.status === "running";
+  const open = isOpen(j);
   const rows = timeline.get(j.id) || [];
-  return `<details data-job="${j.id}" class="activity" ${open ? "open" : ""}><summary>Ход работы${counter(Math.max(j.count, rows.length))}</summary><ol aria-live="polite">${open ? rows.map(eventRow).join("") : ""}</ol></details>`;
+  return `<details data-job="${j.id}" class="activity" ${open ? "open" : ""}><summary hidden>Ход работы</summary><ol aria-live="polite">${open ? historyRows(j.id, rows) : ""}</ol></details>`;
 }
 function appendRows(tail) {
   if (!tail) return;
@@ -1349,13 +1490,18 @@ function appendRows(tail) {
   timeline.set(job, list);
   const el = $("#j" + job + " .activity");
   if (!el) return;
-  el.querySelector("summary span").textContent = list.length;
+  const section = el.closest("section");
+  section.querySelector(".history-toggle .count").textContent = list.length;
+  const preview = section.querySelector(".latest");
+  const latest = latestMessage(rows);
+  if (preview && latest) preview.textContent = latest;
   if (!el.open) return;
   const area = el.closest(".feed");
   const bottom = area.scrollHeight - area.scrollTop - area.clientHeight < 60;
   const ol = el.querySelector("ol");
   const follow = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 48;
-  ol.insertAdjacentHTML("beforeend", rows.map(eventRow).join(""));
+  if (!from) ol.innerHTML = historyRows(job, list);
+  else ol.insertAdjacentHTML("beforeend", rows.map(eventRow).join(""));
   if (follow) ol.scrollTop = ol.scrollHeight;
   if (bottom) area.scrollTop = area.scrollHeight;
 }
@@ -1365,11 +1511,17 @@ document.addEventListener(
     const id = el.dataset.job;
     if (!id || !el.isConnected) return;
     expanded.set(id, el.open);
-    if (!el.open) return;
-    const list = timeline.get(id) || [];
+    el.closest("section")
+      .querySelector(".history-toggle")
+      .setAttribute("aria-expanded", el.open);
     const ol = el.querySelector("ol");
+    if (!el.open) {
+      ol.replaceChildren();
+      return;
+    }
+    const list = timeline.get(id) || [];
     if (!ol.children.length) {
-      ol.innerHTML = list.map(eventRow).join("");
+      ol.innerHTML = historyRows(id, list);
       ol.scrollTop = ol.scrollHeight;
     }
     const workspace = owner(id);
@@ -1386,8 +1538,6 @@ document.addEventListener(
         warn(e);
       }
     }
-    if (el.open && el.querySelector("summary") === document.activeElement)
-      el.scrollIntoView({ block: "nearest" });
   },
   true,
 );
@@ -1418,6 +1568,7 @@ function jobAgent(j) {
 }
 function alertRow(n) {
   const title = {
+    restart: "Работа продолжена после перезапуска",
     limit: "Квота исчерпана",
     switch: n.limited ? "Смена агента из-за лимита" : "Смена агента",
     resume: n.limited
@@ -1430,7 +1581,7 @@ function alertRow(n) {
   const symbol =
     n.type === "switch"
       ? "arrow-right-left"
-      : n.type === "resume"
+      : n.type === "resume" || n.type === "restart"
         ? "rotate-ccw"
         : "triangle-alert";
   return `<div class="notice">${icon(symbol)}<div><div class="notice-title"><b>${esc(title)}</b><time>${eventTime.format(n.at)}</time></div>
@@ -1442,26 +1593,31 @@ function notices(j) {
   const rows = j.notices || [];
   const wait = j.status === "queued" && (j.quotaWait || j.blocked);
   if (!rows.length && !wait) return "";
-  return `<div class="notices" role="status">${rows.length > 3 ? `<details><summary>Предыдущие события${counter(rows.length - 2)}</summary>${rows.slice(0, -2).map(alertRow).join("")}</details>` : ""}
-    ${rows
-      .slice(rows.length > 3 ? -2 : 0)
-      .map(alertRow)
-      .join("")}
+  const previous = wait ? rows : rows.slice(0, -1);
+  return `<div class="notices" role="status">
+    ${!wait ? alertRow(rows.at(-1)) : ""}
     ${wait ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : j.blocked === "incompatible" ? "Нет подходящей модели" : j.blocked === "paused" ? "Нет активных исполнителей" : j.blocked === "quota" ? "Ожидаем доступную квоту" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>` : ""}
+    ${previous.length ? `<details><summary>Предыдущие события${counter(previous.length)}</summary>${previous.map(alertRow).join("")}</details>` : ""}
   </div>`;
 }
 function message(j) {
   const a = agent(j.reviewing ? j.reviewer : j.author || j.worker);
-  return `<section id="j${j.id}"><div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>
- ${j.events
-   .filter((x) => x.startsWith("Корректировка"))
-   .map((x) => {
-     const text = x.replace(/^Корректировка(?: · |: )/, "");
-     return `<div class="user correction" role="group" aria-label="Корректировка">${icon("corner-up-left")}<div>${esc(text)}${media(text)}</div></div>`;
-   })
-   .join("")}
- <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
+  const prompts = [
+    `<div class="user">${esc(j.text)}${media(j.text)}</div><small class="right">${time(j.time)}</small>`,
+    ...j.events
+      .filter((x) => x.startsWith("Корректировка"))
+      .map((x) => {
+        const text = x.replace(/^Корректировка(?: · |: )/, "");
+        return `<div class="user correction" role="group" aria-label="Корректировка">${icon("corner-up-left")}<div>${esc(text)}${media(text)}</div></div>`;
+      }),
+  ];
+  const rows = timeline.get(j.id);
+  return `<section id="j${j.id}">${prompts.slice(0, -1).join("")}
+ <div class="job-top">${prompts.at(-1)}
+ <header>${avatar(a || agent(j.target))}<b>${jobAgent(j)}</b><small class="${j.status}">${j.retryAt ? fact("timer-reset", "Повтор", eventTime.format(j.retryAt)) : icon(statusIcon[j.status]) + statuses[j.status]}</small><div class="grow"></div>${j.count == null ? "" : `<button type="button" class="history-toggle" data-op="history" data-id="${j.id}" aria-expanded="${isOpen(j)}">${icon("chevron-right")}Ход работы${counter(Math.max(j.count, rows?.length || 0))}</button>`}${j.retryAt ? button("retry", "rotate-ccw", "", "Повторить сейчас", j.id) : ""}${pending(j) ? button("cancel", "square", "", "Остановить", j.id) : j.status !== "done" ? button("retry", "rotate-ccw", "Продолжить", "Продолжить задачу", j.id) : ""}</header>
  <div class="meta facts">${modelFacts(j.usedModel || j.model, j.usedEffort ?? j.effort)}${!j.reviewing && j.reviewer ? fact("scan-eye", "Рецензент", agent(j.reviewer)?.name) : ""}</div>
+ ${j.status === "running" ? `<div class="latest">${esc(latestMessage(rows))}</div>` : ""}
+ </div>
  ${j.verdict ? `<details class="verdict"><summary>${j.verdict.startsWith("APPROVE:") ? "Ревью пройдено" : "Запрошены исправления"}</summary>${esc(j.verdict.replace(/^[A-Z]+:\s*/, ""))}</details>` : ""}
  ${activity(j)}
  ${notices(j)}
@@ -1579,6 +1735,31 @@ async function click(op, id) {
         "Скопировать и запустить",
       );
     }
+    case "sound":
+      if (localStorage.getItem("mute")) {
+        localStorage.removeItem("mute");
+        unlockSound();
+        chime("done");
+      } else localStorage.setItem("mute", "on");
+      render();
+      return;
+    case "push":
+      await togglePush();
+      render();
+      return;
+    case "earlier": {
+      const ol = $("#j" + id + " .activity ol");
+      const height = ol.scrollHeight;
+      historyStart.set(id, Math.max(0, historyStart.get(id) - 160));
+      ol.innerHTML = historyRows(id, timeline.get(id));
+      ol.scrollTop += ol.scrollHeight - height;
+      return;
+    }
+    case "history": {
+      const log = $("#j" + id + " .activity");
+      log.open = !log.open;
+      return;
+    }
     case "theme":
       localStorage.setItem(
         "theme",
@@ -1598,6 +1779,7 @@ async function click(op, id) {
       return;
     case "lock":
       await api("logout");
+      localStorage.removeItem("push");
       location.reload();
       return;
     case "open":

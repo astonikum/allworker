@@ -1,0 +1,10 @@
+{
+  "name": "Allworker",
+  "short_name": "Allworker",
+  "lang": "ru",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#3535c4",
+  "background_color": "#13151d",
+  "icons": [{ "src": "/logo.png", "sizes": "512x512", "type": "image/png" }]
+}
