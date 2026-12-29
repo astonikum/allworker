@@ -735,6 +735,8 @@ function render(force = true) {
     if (owner(id)) {
       selectChat([id], id);
       view = "chat";
+      if (innerWidth <= 760) document.body.classList.remove("menu");
+      document.body.classList.remove("panel");
       history.replaceState(null, "", "/");
     }
   }

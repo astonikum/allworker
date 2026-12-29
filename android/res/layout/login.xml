@@ -1,0 +1,24 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:fillViewport="true">
+    <LinearLayout android:orientation="vertical" android:gravity="center_vertical"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="28dp">
+        <TextView android:text="Allworker" android:textSize="30sp" android:letterSpacing="-0.04"
+            android:fontFamily="sans-serif-medium" android:gravity="center_vertical" android:drawableStart="@drawable/logo"
+            android:drawablePadding="12dp" android:textColor="#20222c" android:layout_marginBottom="24dp"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"/>
+        <TextView style="@style/Label" android:text="Адрес сервера" android:labelFor="@+id/server"/>
+        <EditText style="@style/Field" android:id="@id/server" android:inputType="textUri"
+            android:hint="https://example.org:4310" android:imeOptions="actionNext"/>
+        <TextView style="@style/Label" android:text="Логин" android:labelFor="@+id/user"/>
+        <EditText style="@style/Field" android:id="@id/user" android:inputType="textNoSuggestions"
+            android:autofillHints="username" android:imeOptions="actionNext"/>
+        <TextView style="@style/Label" android:text="Пароль" android:labelFor="@+id/password"/>
+        <EditText style="@style/Field" android:id="@id/password" android:inputType="textPassword"
+            android:saveEnabled="false" android:autofillHints="password" android:imeOptions="actionDone"/>
+        <Button android:id="@+id/login" android:layout_width="match_parent" android:layout_height="52dp"
+            android:background="@drawable/login_button" android:textColor="#ffffff" android:text="Войти"
+            android:textAllCaps="false" android:textSize="16sp" android:layout_marginTop="24dp"/>
+        <TextView style="@style/Label" android:id="@+id/error" android:textColor="#aa3030"
+            android:visibility="gone" android:accessibilityLiveRegion="polite"/>
+    </LinearLayout>
+</ScrollView>

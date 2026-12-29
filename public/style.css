@@ -1351,6 +1351,7 @@ dialog [role="alert"] {
 }
 .activity {
   white-space: normal;
+  margin-block: 0;
 }
 .activity summary {
   font-weight: 500;
@@ -1966,6 +1967,11 @@ dialog:has(#default-picker) header {
   color: var(--speech);
   background: var(--sky);
   border-radius: 0 12px 12px 12px;
+}
+.job-top:has(.latest:not(:empty))
+  ~ .activity
+  li:nth-last-child(1 of .message:not(.edit)) {
+  display: none;
 }
 .history-toggle {
   gap: 6px;
