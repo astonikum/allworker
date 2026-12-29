@@ -820,7 +820,7 @@ function routing(project) {
     }</div>
     <div class="route-end">${icon("arrow-down")}${reviewer ? `<div class="route-node">${icon("scan-eye")}<div class="grow">Ревью от ${esc(reviewer.name)}<small>${routeStatus(project, reviewer)}</small></div>${pauseButton(project, reviewer.id)}</div>` : fact("circle-check", "Выход", "Результат")}</div>
     <label class="exact"><input type="checkbox" name="exact" ${project.exact ? "checked" : ""}>Только та же модель и уровень</label>
-    <p class="hint">Явный выбор в чате имеет приоритет. Пауза действует сразу. Если агент работает, контейнер перезапустится.</p>`,
+    <p class="hint">Выбор в чате важнее порядка. Пауза действует сразу.</p>`,
     "routing",
   );
 }
@@ -1263,7 +1263,7 @@ async function click(op, id) {
             .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
             .join("")}</select></label>
         <label>Задача<textarea name="text" required rows="4" maxlength="16000">${esc(mode === "task" && draft && p === projectById ? draft.value : "")}</textarea></label>
-        <p class="hint">Отдельный контейнер и чат. Копируются файлы и правила без ключа GitHub. Изменения останутся в копии.</p>`,
+        <p class="hint">Отдельный контейнер и чат. Копируются правила и все файлы, включая скрытые. Подключение GitHub остаётся в исходном проекте. Слияние вручную.</p>`,
         "parallel",
         "Скопировать и запустить",
       );

@@ -1520,6 +1520,19 @@ form:has([name="confirm"]) .primary {
   justify-self: center;
   color: var(--blue);
 }
+dialog:has(.route-list) {
+  padding-block: 16px;
+}
+dialog:has(.route-list) header,
+dialog label.exact:not([hidden]) {
+  margin-bottom: 8px;
+}
+.exact + .hint {
+  margin: 0;
+}
+.exact ~ .primary {
+  margin-top: 12px;
+}
 .route-list .bot {
   width: 27px;
 }
@@ -1527,7 +1540,7 @@ form:has([name="confirm"]) .primary {
   position: relative;
   border-radius: 10px;
   background: var(--bg);
-  padding: 9px 10px;
+  padding: 6px 10px;
   gap: 6px;
 }
 .route-node .grow {
@@ -1551,7 +1564,7 @@ form:has([name="confirm"]) .primary {
 }
 .route-end {
   flex-direction: column;
-  margin-bottom: 18px;
+  margin-bottom: 12px;
 }
 form:has([value="auto"]:checked)
   .route-node
