@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   pick,
   route,
+  capUntil,
+  projectOrder,
   context,
   execute,
   settings,
@@ -165,6 +167,21 @@ test("quota fallback prefers the same model and level, never the reviewer", () =
   const busy = new Set();
   const choice = route(agents, job, busy, 10);
   assert.equal(choice.agent.id, "match");
+  const project = { order: ["other", "same", "match", "review"] };
+  assert.equal(route(agents, job, busy, 10, project).agent.id, "other");
+  project.exact = true;
+  assert.equal(route(agents, job, busy, 10, project).agent.id, "match");
+  project.paused = ["match"];
+  assert.equal(route(agents, job, busy, 10, project).blocked, "incompatible");
+  assert.equal(
+    route(agents, job, busy, 100, { paused: ["primary"] }).agent.id,
+    "match",
+  );
+  assert.equal(
+    route(agents, job, busy, 100, { order: ["other"], paused: ["other"] })
+      .blocked,
+    "paused",
+  );
   assert.deepEqual(choice.config, { model: "astra", effort: "persistent" });
   busy.add("match");
   assert.deepEqual(route(agents, job, busy, 10).config, {
@@ -191,4 +208,38 @@ test("quota fallback prefers the same model and level, never the reviewer", () =
     ).waitUntil,
     200,
   );
+});
+test("per-agent budget keeps the longest depleted window and releases on reset", () => {
+  const agent = {
+    id: "a",
+    enabled: true,
+    type: "codex",
+    auth: {},
+    cap: 80,
+    quota: {
+      windows: [
+        { unit: "codex", used: 80, reset: 20 },
+        { unit: "codex", used: 91, reset: 40 },
+      ],
+    },
+  };
+  assert.equal(capUntil(agent, 10), 40);
+  assert.equal(route([agent], {}, new Set(), 25).waitUntil, 40);
+  assert.equal(route([agent], {}, new Set(), 40).agent, agent);
+  assert.equal(capUntil({ ...agent, cap: 100 }, 10), 0);
+  assert.equal(
+    capUntil({
+      type: "api",
+      cap: 80,
+      quota: { windows: [{ limit: 50, remaining: 10 }] },
+    }),
+    Infinity,
+  );
+  const projects = [{ priority: -1 }, {}, { priority: 1 }, { priority: 0 }];
+  assert.deepEqual(projectOrder(projects), [
+    projects[2],
+    projects[1],
+    projects[3],
+    projects[0],
+  ]);
 });

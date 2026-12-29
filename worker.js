@@ -172,6 +172,47 @@ export async function provision(p) {
     "allworker:local",
   ]);
 }
+export async function copyWorkspace(source, dest) {
+  await docker([
+    ...isolated.slice(0, -1),
+    "--network",
+    "none",
+    "-v",
+    source.box + ":/source:ro",
+    "-v",
+    dest.box + ":/work",
+    isolated.at(-1),
+    "sh",
+    "-ec",
+    `du -sk /source > /tmp/size
+    needed=$(cut -f1 /tmp/size)
+    free=$(df -Pk /work | awk 'END {print $4}')
+    test "$free" -gt "$((needed+4194304))" || { echo "Для копии нужно место и 4 ГБ запаса" >&2; exit 1; }
+    cp -a --no-preserve=ownership /source/. /work/`,
+  ]);
+}
+
+// A custom cap is based on measured provider windows, never estimated tokens.
+export function capUntil(a, now = Date.now()) {
+  if (!a.cap || a.cap === 100) return 0;
+  if (a.type === "codex" && (!a.quota || a.quotaError)) return Infinity;
+  let until = 0;
+  for (const w of a.quota?.windows || []) {
+    if (a.type === "codex" && w.unit !== "codex") continue;
+    const used =
+      w.used ??
+      (w.limit && w.remaining != null
+        ? (100 * (w.limit - w.remaining)) / w.limit
+        : null);
+    if (used != null && used >= a.cap && (!w.reset || w.reset > now))
+      until = Math.max(until, w.reset || Infinity);
+  }
+  return until;
+}
+
+export function projectOrder(projects) {
+  return [...projects].sort((a, b) => (b.priority || 0) - (a.priority || 0));
+}
 function assignment(a, job) {
   if (job.candidate) return settings(a);
   if (job.target === a.id || !job.model) return settings(a, job);
@@ -195,28 +236,38 @@ function assignment(a, job) {
   return { model, effort };
 }
 
-export function route(agents, job, busy, now = Date.now()) {
+export function route(agents, job, busy, now = Date.now(), project = {}) {
+  const { order, paused = [] } = project;
   const available = agents.filter(
     (a) =>
       a.enabled &&
       ready(a) &&
+      !paused.includes(a.id) &&
       (job.candidate
         ? a.id === job.reviewer && a.id !== job.author
-        : a.id !== job.reviewer),
+        : a.id !== job.reviewer && (!order || order.includes(a.id))),
   );
   const target = !job.candidate && job.target;
   const primary = target && available.find((a) => a.id === target);
-  // A busy or manually disabled target is not a quota failure.
-  if (target && !primary) return {};
+  const until = (a) => Math.max(a.until || 0, capUntil(a, now));
+  // Busy targets keep their place. An explicit pause allows a replacement.
   const pool =
-    primary && primary.until <= now && !job.quotaWait ? [primary] : available;
+    primary && until(primary) <= now && !job.quotaWait ? [primary] : available;
   const choices = pool
-    .filter((a) => a.until <= now && !busy.has(a.id))
-    .map((agent) => ({ agent, config: assignment(agent, job) }));
+    .filter((a) => until(a) <= now && !busy.has(a.id))
+    .map((agent) => ({ agent, config: assignment(agent, job) }))
+    .filter(
+      ({ config }) =>
+        job.candidate ||
+        !project.exact ||
+        ((!job.model || config.model === job.model) &&
+          (!job.effort || config.effort === job.effort)),
+    );
   if (choices.length)
     return choices.sort(
       (a, b) =>
         Number(b.agent.id === target) - Number(a.agent.id === target) ||
+        (order && order.indexOf(a.agent.id) - order.indexOf(b.agent.id)) ||
         (job.model &&
           Number(b.config.model === job.model) -
             Number(a.config.model === job.model)) ||
@@ -230,13 +281,21 @@ export function route(agents, job, busy, now = Date.now()) {
             Number(a.agent.type === primary.type)) ||
         a.agent.last - b.agent.last,
     )[0];
-  const limited = pool.filter((a) => a.until > now);
+  const limited = pool.filter((a) => until(a) > now);
   if (
     limited.length &&
-    (primary?.until > now || limited.length === pool.length || job.quotaWait)
+    ((primary && until(primary) > now) ||
+      limited.length === pool.length ||
+      job.quotaWait)
   )
-    return { waitUntil: Math.min(...limited.map((a) => a.until)) };
-  return {};
+    return { waitUntil: Math.min(...limited.map(until)), blocked: "quota" };
+  return {
+    blocked: !available.length
+      ? "paused"
+      : !choices.length && !pool.some((a) => busy.has(a.id))
+        ? "incompatible"
+        : "busy",
+  };
 }
 export function pick(agents, job, busy, now = Date.now()) {
   return route(agents, job, busy, now).agent;
@@ -312,6 +371,7 @@ async function api(a, p, prompt, signal, log, model, effort, reviewing) {
     { role: "user", content: prompt },
   ];
   for (let i = 0; i < 20; i++) {
+    if (capUntil(a)) throw Error("Agent budget reached");
     const response = await fetch(a.url, {
       method: "POST",
       redirect: "error",

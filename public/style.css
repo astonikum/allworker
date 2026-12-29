@@ -1460,3 +1460,172 @@ dialog [role="alert"] {
 .activity .output-text pre {
   max-height: none;
 }
+
+:root {
+  --speech: #144f9c;
+  --sky: #eaf3ff;
+}
+html[data-theme="dark"] {
+  --speech: #9acaff;
+  --sky: #152b47;
+}
+.activity .message:not(.edit) {
+  color: var(--speech);
+}
+.activity .message:not(.edit) .comment {
+  padding: 10px 14px;
+  margin-top: 5px;
+  background: var(--sky);
+  color: var(--speech);
+  border-radius: 0 12px 12px 12px;
+}
+.activity .message .comment code {
+  color: inherit;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.actions {
+  display: grid;
+  gap: 4px;
+}
+.actions button {
+  justify-content: start;
+}
+.actions [data-op="deleteProject"],
+button[data-op="deleteProject"] {
+  color: var(--danger);
+}
+form:has([name="confirm"]) .primary {
+  background: #a13232;
+}
+.route-start,
+.route-end,
+.route-node {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.route-start,
+.route-end {
+  justify-content: center;
+  font-weight: 550;
+  color: var(--blue);
+}
+.route-list {
+  display: grid;
+  gap: 4px;
+  margin-block: 8px;
+}
+.route-list > svg {
+  justify-self: center;
+  color: var(--blue);
+}
+.route-list .bot {
+  width: 27px;
+}
+.route-node {
+  position: relative;
+  border-radius: 10px;
+  background: var(--bg);
+  padding: 9px 10px;
+  gap: 6px;
+}
+.route-node .grow {
+  min-width: 0;
+}
+.route-node button {
+  flex: none;
+  padding: 6px;
+}
+.route-node b {
+  font-size: 14px;
+}
+.route-node small {
+  font-size: 13px;
+}
+.route-node [data-op="resumeProject"] {
+  color: var(--positive);
+}
+.route-node:has([data-op="resumeProject"]) b {
+  color: var(--muted);
+}
+.route-end {
+  flex-direction: column;
+  margin-bottom: 18px;
+}
+form:has([value="auto"]:checked)
+  .route-node
+  :is(input, [data-op="earlier"], [data-op="later"]) {
+  display: none;
+}
+form:has([value="ordered"]:checked) .route-node:not(:has(:checked)) {
+  background: transparent;
+  color: var(--muted);
+}
+.route-node input,
+.exact input {
+  accent-color: var(--blue);
+  width: 17px;
+  height: 17px;
+  margin: 0 4px 0 0;
+  flex: none;
+}
+dialog label.exact:not([hidden]) {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+}
+.route-node:first-of-type [data-op="earlier"],
+.route-node:last-child [data-op="later"] {
+  visibility: hidden;
+}
+.route-node:has([data-op="resumeProject"]) {
+  background: var(--surface);
+  outline: 1px dashed var(--stroke);
+}
+.route-list .link-arrow {
+  display: none;
+}
+form:has([value="ordered"]:checked)
+  .route-node:has(:checked):has(~ .route-node :checked) {
+  margin-bottom: 24px;
+}
+form:has([value="ordered"]:checked)
+  .route-node:has(:checked):has(~ .route-node :checked)
+  .link-arrow {
+  display: block;
+  position: absolute;
+  bottom: -23px;
+  left: calc(50% - 9px);
+  color: var(--blue);
+}
+@media (max-width: 510px) {
+  .compose [data-op="parallel"],
+  main > header [data-op="git"] {
+    font-size: 0;
+    gap: 0;
+  }
+  .connection .line button {
+    padding: 6px;
+  }
+  .route-node .bot {
+    display: none;
+  }
+  .route-node button {
+    padding: 4px;
+  }
+}
+@media (max-width: 365px) {
+  .tabs button {
+    font-size: 13px;
+    gap: 3px;
+    padding-inline: 5px;
+  }
+  .tabs [data-op="task"] svg,
+  .tabs [data-op="correct"] svg {
+    display: none;
+  }
+  .connection .line .bot {
+    display: none;
+  }
+}

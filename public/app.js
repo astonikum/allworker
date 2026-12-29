@@ -386,6 +386,11 @@ function popup(title, body, op = "", submit = "Сохранить") {
     const f = e.currentTarget;
     if (!op) return;
     const b = Object.fromEntries(new FormData(f));
+    if (op === "routing") {
+      b.order =
+        b.policy === "ordered" ? new FormData(f).getAll("executor") : null;
+      b.exact = !!b.exact;
+    }
     if (op === "agent" && b.type === "api")
       b.models = Array.from(
         f.querySelectorAll("datalist option"),
@@ -395,11 +400,20 @@ function popup(title, body, op = "", submit = "Сохранить") {
     submit.disabled = true;
     const label = submit.textContent;
     if (op === "github") submit.textContent = "Проверяем GitHub…";
+    if (op === "parallel") submit.textContent = "Копируем файлы…";
     if (op === "project") submit.textContent = "Создаём проект…";
     try {
       const result = await api(op, b, true);
+      if (!f.isConnected || !modal.open) return applyState(result.state);
       modal.close();
-      if (op === "project") {
+      if (op === "deleteProject") {
+        localStorage.removeItem("choice:" + b.project);
+        view = "projects";
+        mode = "task";
+      }
+      if (op === "project" || op === "parallel") {
+        if ($("#draft")) $("#draft").value = "";
+        mode = "task";
         view = "chat";
         p = { id: result.id };
         side = "queue";
@@ -510,7 +524,7 @@ function render(force = true) {
  ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
  <footer>${icon("hard-drive")}<span>Личный сервер</span>${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
-  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("settings", "settings-2", "", "Правила проекта")}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
+  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("manage", "settings-2", "", "Настройки проекта", p.id)}${button("routing", "workflow", "", "Маршрутизация", p.id)}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
     for (const el of document.querySelectorAll(".activity[open]")) {
       const list = el.querySelector("ol");
@@ -720,6 +734,96 @@ function configure(a) {
   bindDefault(a);
 }
 
+function eligible(project, a) {
+  return (
+    a.id !== project.reviewer &&
+    a.connected &&
+    a.enabled &&
+    !project.paused?.includes(a.id) &&
+    (!project.order || project.order.includes(a.id))
+  );
+}
+function projectId(project) {
+  return `<input type="hidden" name="project" value="${project.id}">`;
+}
+function manage(project) {
+  const parent = state.projects.find((x) => x.id === project.parent);
+  popup(
+    "Настройки проекта",
+    projectId(project) +
+      field("name", "Название", project.name) +
+      `<label>Приоритет<select name="priority">${[
+        [1, "Высокий"],
+        [0, "Обычный"],
+        [-1, "Низкий"],
+      ]
+        .map(
+          ([value, label]) =>
+            `<option value="${value}" ${value === (project.priority || 0) ? "selected" : ""}>${label}</option>`,
+        )
+        .join("")}</select></label>
+   ${parent ? fact("git-fork", "Исходный проект", parent.name) : ""}
+   <div class="actions">${button("routing", "workflow", "Маршрутизация", "Маршрутизация", project.id)}
+   ${button("settings", "list-checks", "Правила и ревью", "Правила и ревью", project.id)}
+   ${button("parallel", "git-fork", "Параллельная задача", "Параллельная задача", project.id)}
+   ${button("deleteProject", "trash-2", "Удалить проект", "Удалить проект", project.id)}</div>`,
+    "manage",
+  );
+}
+function pauseButton(project, id) {
+  return project.paused?.includes(id)
+    ? button("resumeProject", "play", "", "Вернуть в проект", id)
+    : button("pauseProject", "pause", "", "Пауза в проекте", id);
+}
+function routeStatus(project, a) {
+  return !a.connected
+    ? "Нет подключения"
+    : !a.enabled
+      ? "Общая пауза"
+      : project.paused?.includes(a.id)
+        ? "Пауза в проекте"
+        : a.capped
+          ? a.quotaError
+            ? "Нет данных о квоте"
+            : "Порог расхода"
+          : a.until > Date.now()
+            ? "Лимит исчерпан"
+            : esc(a.model || a.defaultModel || a.type);
+}
+function routing(project) {
+  const reviewer = agent(project.reviewer);
+  const order = project.order || [];
+  const items = state.agents
+    .filter((a) => a.id !== project.reviewer)
+    .sort(
+      (a, b) =>
+        (order.includes(a.id) ? order.indexOf(a.id) : Infinity) -
+        (order.includes(b.id) ? order.indexOf(b.id) : Infinity),
+    );
+  popup(
+    "Маршрутизация",
+    projectId(project) +
+      `<label>Выбор исполнителя<select name="policy"><option value="auto">Автоматически</option><option value="ordered" ${project.order ? "selected" : ""}>По порядку</option></select></label>
+    <div class="route-start">${icon("inbox")}${esc(project.name)}</div>
+    <div class="route-list">${icon("arrow-down")}${
+      items
+        .map(
+          (a) => `<div class="route-node">
+      <span class="link-arrow">${icon("arrow-down")}</span>
+      <input type="checkbox" name="executor" value="${a.id}" aria-label="Включить в маршрут ${esc(a.name)}" ${!project.order || order.includes(a.id) ? "checked" : ""}>
+      ${bot(a.type)}<div class="grow"><b>${esc(a.name)}</b><small>${routeStatus(project, a)}</small></div>
+      ${button("earlier", "arrow-up", "", "Выше", a.id)}${button("later", "arrow-down", "", "Ниже", a.id)}
+      ${pauseButton(project, a.id)}
+    </div>`,
+        )
+        .join("") || "<p>Нет исполнителей</p>"
+    }</div>
+    <div class="route-end">${icon("arrow-down")}${reviewer ? `<div class="route-node">${icon("scan-eye")}<div class="grow">Ревью от ${esc(reviewer.name)}<small>${routeStatus(project, reviewer)}</small></div>${pauseButton(project, reviewer.id)}</div>` : fact("circle-check", "Выход", "Результат")}</div>
+    <label class="exact"><input type="checkbox" name="exact" ${project.exact ? "checked" : ""}>Только та же модель и уровень</label>
+    <p class="hint">Явный выбор в чате имеет приоритет. Пауза действует сразу. Если агент работает, контейнер перезапустится.</p>`,
+    "routing",
+  );
+}
 function listing() {
   const agents = view === "agents",
     list = agents ? state.agents : state.projects;
@@ -740,30 +844,38 @@ function listing() {
               ? `<span class="${status}">${statuses[status]}${counter(n)}</span>`
               : "";
           })
-          .join("")}</section>`;
+          .join(
+            "",
+          )}${a.priority ? fact("flag", "Приоритет", a.priority === 1 ? "Высокий" : "Низкий") : ""}${button("manage", "settings-2", "", "Настройки проекта", a.id)}</section>`;
       }
       const job = state.projects.find((x) =>
         x.jobs.some((j) => j.worker === a.id && j.status === "running"),
       );
-      const limited = a.until > Date.now();
+      const limited = a.until > Date.now() || a.capped;
       const status = !a.connected
         ? "Нет подключения"
         : !a.enabled
-          ? "Отключён"
+          ? "На паузе"
           : job
             ? "В работе"
             : limited
-              ? "Лимит исчерпан"
+              ? a.capped
+                ? a.quotaError
+                  ? "Нет данных о квоте"
+                  : "Порог расхода"
+                : "Лимит исчерпан"
               : "Свободен";
       return `<section class="connection"><div class="line">${bot(a.type)}
       <b>${esc(a.name)}</b><div class="grow"></div>
       ${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}
       ${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}
+      ${button("budget", "gauge", "", "Порог расхода", a.id)}
       ${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}
     </div>
     <div class="facts">${modelFacts(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort)}
+      ${a.cap < 100 ? fact("gauge", "Порог расхода", a.cap + "%") : ""}
       <span class="availability ${job ? "running" : status === "Свободен" ? "done" : limited || !a.connected ? "problem" : ""}">${status}</span>
-      ${job ? fact("box", "Проект", job.name) : limited && !a.quota?.windows.some((w) => w.reset === a.until) ? dateTime(a.until) : ""}
+      ${job ? fact("box", "Проект", job.name) : a.until > Date.now() && !a.quota?.windows.some((w) => w.reset === a.until) ? dateTime(a.until) : ""}
     </div>${limits(a)}</section>`;
     })
     .join("")}</article>`;
@@ -773,11 +885,11 @@ function chat() {
   main.dataset.side = side;
   const list = p.jobs.filter(pending);
   return `<div class="workspace"><div class="thread"><div class="feed"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2>${state.agents.some((a) => a.connected !== false) ? "" : button("agents", "bot", "Агенты")}`}</article></div>
- <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}</div>
+ <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}<div class="grow"></div>${button("parallel", "git-fork", "Параллельно", "Параллельная задача", p.id)}</div>
  ${mode === "correct" ? `<div class="ref">${icon("corner-up-left")}<span>${esc(current.text)}</span></div>` : mode === "expired" ? "<small>Задача завершилась. Выберите режим заново.</small>" : ""}
  <div class="input"><textarea id="draft" rows="2" placeholder="${mode === "task" ? "Опишите задачу…" : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
  <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents
-   .filter((a) => a.id !== p.reviewer && a.connected !== false && a.enabled)
+   .filter((a) => eligible(p, a))
    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
    .join(
      "",
@@ -998,6 +1110,8 @@ function alertRow(n) {
       ? "Квота доступна, работа продолжена"
       : "Повторный запуск",
     problem: "Проблема агента",
+    budget: "Достигнут порог расхода",
+    pause: "Агент на паузе",
   }[n.type];
   const symbol =
     n.type === "switch"
@@ -1012,14 +1126,14 @@ function alertRow(n) {
 }
 function notices(j) {
   const rows = j.notices || [];
-  const wait = j.status === "queued" && j.quotaWait;
+  const wait = j.status === "queued" && (j.quotaWait || j.blocked);
   if (!rows.length && !wait) return "";
   return `<div class="notices" role="status">${rows.length > 3 ? `<details><summary>Предыдущие события${counter(rows.length - 2)}</summary>${rows.slice(0, -2).map(alertRow).join("")}</details>` : ""}
     ${rows
       .slice(rows.length > 3 ? -2 : 0)
       .map(alertRow)
       .join("")}
-    ${wait ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>` : ""}
+    ${wait ? `<div class="notice">${icon("clock")}<div class="facts"><b>${j.reviewing ? "Ожидаем рецензента" : j.blocked === "incompatible" ? "Нет подходящей модели" : j.blocked === "paused" ? "Нет активных исполнителей" : j.blocked === "quota" ? "Ожидаем доступную квоту" : "Ожидаем свободного агента"}</b>${j.waitUntil ? dateTime(j.waitUntil) : ""}</div></div>` : ""}
   </div>`;
 }
 function message(j) {
@@ -1055,15 +1169,105 @@ async function upload(file) {
   $("#draft").value += " " + file.name + " ";
   $("#draft").focus();
 }
+function confirmPause(id, project) {
+  const active = state.projects.find(
+    (x) =>
+      (!project || x.id === project) &&
+      x.jobs.some((j) => j.worker === id && j.status === "running"),
+  );
+  return (
+    !active ||
+    confirm(
+      `Приостановить агента? Контейнер «${active.name}» перезапустится, включая консоль. Задача вернётся в очередь.`,
+    )
+  );
+}
 async function click(op, id) {
   const draft = $("#draft");
   let result;
   if (
     recording &&
-    ["projects", "agents", "open", "new", "add", "lock", "send"].includes(op)
+    [
+      "projects",
+      "agents",
+      "open",
+      "new",
+      "add",
+      "lock",
+      "send",
+      "parallel",
+    ].includes(op)
   )
     throw Error("Сначала завершите запись");
+  const projectById = state.projects.find((x) => x.id === id);
   switch (op) {
+    case "manage":
+      return manage(projectById);
+    case "deleteProject":
+      return popup(
+        "Удалить проект?",
+        projectId(projectById) +
+          `<p>Будут удалены контейнер, файлы и чат. Введите название проекта для подтверждения.</p><b>${esc(projectById.name)}</b>` +
+          field("confirm", "Название"),
+        "deleteProject",
+        "Удалить навсегда",
+      );
+    case "budget": {
+      const a = agent(id);
+      return popup(
+        "Порог расхода",
+        `<input type="hidden" name="agent" value="${a.id}"><label>${esc(a.name)}<input type="number" min="1" max="100" step="1" required name="cap" value="${a.cap || 100}"></label>
+      <p class="hint">Процент использованной квоты в каждом окне. При 80% останется около 20% для вас. Учитывается весь аккаунт. Между замерами возможен перерасход. При достижении порога активный контейнер перезапустится.</p>
+      ${a.type !== "codex" ? '<p class="hint">Порог действует только при наличии данных от провайдера.</p>' : ""}`,
+        "budget",
+      );
+    }
+    case "routing":
+      return routing(projectById);
+    case "earlier":
+    case "later": {
+      const node = modal
+        .querySelector(`[data-op="${op}"][data-id="${id}"]`)
+        .closest(".route-node");
+      if (op === "earlier") node.previousElementSibling?.before(node);
+      else node.nextElementSibling?.after(node);
+      return;
+    }
+    case "pauseProject":
+    case "resumeProject": {
+      const form = modal.querySelector("form");
+      const project = form.elements.project.value;
+      if (op === "pauseProject" && !confirmPause(id, project)) return;
+      const response = await api(
+        "pauseProject",
+        { agent: id, project, paused: op === "pauseProject" },
+        true,
+      );
+      applyState(response.state);
+      const a = agent(id);
+      const node = form.querySelector(`[data-op="${op}"][data-id="${id}"]`);
+      const updated = state.projects.find((x) => x.id === project);
+      node.closest(".route-node").querySelector("small").innerHTML =
+        routeStatus(updated, a);
+      node.outerHTML = pauseButton(updated, id);
+      return;
+    }
+    case "parallel": {
+      const name = projectById.name.slice(0, 43) + " (копия)";
+      return popup(
+        "Параллельная задача",
+        projectId(projectById) +
+          field("name", "Новая копия проекта", name) +
+          `<label>Исполнитель<select name="agent"><option value="">Авто</option>${state.agents
+            .filter((a) => eligible(projectById, a))
+            .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
+            .join("")}</select></label>
+        <label>Задача<textarea name="text" required rows="4" maxlength="16000">${esc(mode === "task" && draft && p === projectById ? draft.value : "")}</textarea></label>
+        <p class="hint">Отдельный контейнер и чат. Копируются файлы и правила без ключа GitHub. Изменения останутся в копии.</p>`,
+        "parallel",
+        "Скопировать и запустить",
+      );
+    }
     case "theme":
       localStorage.setItem(
         "theme",
@@ -1219,9 +1423,11 @@ async function click(op, id) {
       return;
     }
     case "settings": {
+      const p = projectById;
       popup(
-        "Правила проекта",
-        `<label>Постоянные инструкции<textarea name="rules" rows="6">${esc(p.rules)}</textarea></label>` +
+        "Правила и ревью",
+        projectId(p) +
+          `<label>Постоянные инструкции<textarea name="rules" rows="6">${esc(p.rules)}</textarea></label>` +
           field(
             "test",
             "Команда проверки после ответа",
@@ -1297,6 +1503,7 @@ async function click(op, id) {
     case "access":
       return openTerminal(".", null, agent(id));
     case "toggle":
+      if (agent(id).enabled && !confirmPause(id)) return;
       result = await api(op, { agent: id }, true);
       break;
     case "retry":

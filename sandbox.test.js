@@ -224,6 +224,60 @@ test(
     });
     assert.ok(tail.rows.some((r) => r.title.includes("available")));
     assert.equal(first.activity, undefined);
+    await api("agent", {
+      type: "api",
+      name: "parallel",
+      model: "test",
+      url: "http://127.0.0.1:" + mock.address().port + "/parallel",
+    });
+    const parallel = (await api("state")).agents.at(-1).id;
+    await api("routing", { order: [s.agents[1].id, parallel], exact: true });
+    const copy = await api("parallel", {
+      name: "Independent",
+      text: "COPY",
+      agent: parallel,
+    });
+    let removed = false;
+    t.after(async () => {
+      if (removed) return;
+      await docker(["rm", "-f", "aw-" + copy.id]).catch(() => {});
+      await docker(["volume", "rm", "aw-" + copy.id]).catch(() => {});
+    });
+    await api("manage", { project: copy.id, name: "Renamed", priority: 1 });
+    const both = await until((s) => s.projects[0].jobs[0]?.status === "done");
+    assert.equal(both.projects[0].id, copy.id);
+    assert.equal(both.projects[0].parent, project);
+    assert.equal(both.projects[1].jobs[0].status, "running");
+    assert.equal(
+      (await api("file", { project: copy.id, name: "./output.txt" })).trim(),
+      data,
+    );
+    assert.ok(!(await api("files")).some((f) => f.name === "output.txt"));
+    await assert.rejects(
+      api("deleteProject", { project: copy.id, confirm: "wrong" }),
+    );
+    await api("deleteProject", { project: copy.id, confirm: "Renamed" });
+    removed = true;
+    await api("pauseProject", { agent: s.agents[1].id, paused: true });
+    await until(
+      (s) =>
+        s.projects[0].jobs[0].worker === parallel &&
+        s.projects[0].jobs[0].status === "running",
+    );
+    await api("pauseProject", { agent: s.agents[1].id, paused: false });
+    await assert.rejects(api("budget", { agent: parallel, cap: 0 }));
+    await api("budget", { agent: parallel, cap: 80 });
+    const switched = await until(
+      (x) =>
+        x.projects[0].jobs[0].worker === s.agents[1].id &&
+        x.projects[0].jobs[0].status === "running",
+    );
+    assert.ok(switched.agents.find((a) => a.id === parallel).capped);
+    assert.ok(
+      switched.projects[0].jobs[0].notices.some((n) => n.type === "budget"),
+    );
+    await api("budget", { agent: parallel, cap: 100 });
+    await api("routing", { order: null });
     await api("correct", { job: first.id, text: "CORRECTED" });
     await until((s) => s.projects[0].jobs.every((j) => j.status === "done"));
     const history = await api("activity", {
@@ -253,8 +307,8 @@ test(
       url: base + "/review",
     });
     const { agents } = await api("state");
-    const writer = agents[2].id,
-      reviewer = agents[3].id;
+    const writer = agents.find((a) => a.name === "writer").id,
+      reviewer = agents.find((a) => a.name === "review").id;
     assert.deepEqual((await api("catalog", { agent: writer })).models, [
       "fast",
       "precise",
@@ -275,8 +329,11 @@ test(
       (s) => s.projects[0].jobs.at(-1).status === "done",
     );
     assert.equal(reviews, 2);
-    assert.equal(result.agents[2].quota.windows[0].remaining, 17);
-    assert.equal(result.agents[2].model, "fast");
+    assert.equal(
+      result.agents.find((a) => a.id === writer).quota.windows[0].remaining,
+      17,
+    );
+    assert.equal(result.agents.find((a) => a.id === writer).model, "fast");
     assert.equal(result.projects[0].jobs.at(-1).usedEffort, "high");
     assert.deepEqual(efforts.slice(-6), [
       "high",

@@ -20,6 +20,9 @@ import {
   docker,
   run,
   provision,
+  copyWorkspace,
+  projectOrder,
+  capUntil,
   route,
   execute,
   settings,
@@ -38,6 +41,7 @@ function save() {
 const { projects, agents } = state;
 
 const active = new Map(),
+  copying = new Set(),
   resetting = new Set();
 const account = process.env.AW_ACCOUNT_FILE
   ? JSON.parse(readFileSync(process.env.AW_ACCOUNT_FILE, "utf8"))
@@ -146,6 +150,8 @@ function refreshCodex(a) {
     .finally(() => {
       refreshing.delete(a);
       save();
+      if (!a.quotaError && capUntil(a))
+        suspendWorker(a, "budget").catch(() => {});
     });
   refreshing.set(a, request);
   return request;
@@ -154,7 +160,10 @@ async function pollQuotas() {
   for (const a of agents) {
     if (a.type === "codex" && ready(a)) await refreshCodex(a);
   }
-  setTimeout(pollQuotas, 120000).unref();
+  setTimeout(
+    pollQuotas,
+    agents.some((a) => a.cap < 100 && a.type === "codex") ? 30000 : 120000,
+  ).unref();
 }
 void pollQuotas();
 async function work(p, j, a, config) {
@@ -182,6 +191,7 @@ async function work(p, j, a, config) {
   }
   delete j.quotaWait;
   delete j.waitUntil;
+  delete j.blocked;
   delete j.retryAt;
   j.status = "running";
   j.answer = "";
@@ -323,7 +333,12 @@ async function work(p, j, a, config) {
     }
   } catch (e) {
     if (ctrl.signal.aborted) return;
-    if (
+    if (e.message === "Agent budget reached") {
+      notice(j, "budget", { name: a.name });
+      if (!reviewing) j.interruptions = (j.interruptions || 0) + 1;
+      j.status = "queued";
+      j.quotaWait = true;
+    } else if (
       /\b429\b|rate.limit|usage.limit|quota exceeded|out of extra usage/i.test(
         e.message,
       )
@@ -387,24 +402,44 @@ function tick() {
       p.jobs.filter((j) => j.status === "running").map((j) => j.worker),
     ),
   );
-  for (const p of projects) {
+  for (const p of projectOrder(projects)) {
     if (active.has(p.id) || resetting.has(p.id)) continue;
     const j = p.jobs.find((j) => ["queued", "question"].includes(j.status));
     if (j?.status !== "queued" || j.retryAt > stamp()) continue;
-    const { agent: a, config, waitUntil } = route(agents, j, busy);
+    const {
+      agent: a,
+      config,
+      waitUntil,
+      blocked,
+    } = route(agents, j, busy, stamp(), p);
     if (a) {
       delete j.preferred;
       busy.add(a.id);
       j.worker = a.id;
       void work(p, j, a, config);
-    } else if (j.waitUntil !== waitUntil) {
-      j.waitUntil = waitUntil;
-      if (waitUntil) j.quotaWait = true;
+    } else if (
+      j.waitUntil !== (Number.isFinite(waitUntil) ? waitUntil : undefined) ||
+      j.blocked !== blocked
+    ) {
+      j.waitUntil = Number.isFinite(waitUntil) ? waitUntil : undefined;
+      j.blocked = blocked;
+      j.quotaWait = blocked === "quota";
       save();
     }
   }
 }
 setInterval(tick, 1500);
+async function suspendWorker(a, type, onlyProject) {
+  for (const p of onlyProject ? [onlyProject] : projects) {
+    const j = p.jobs.find((j) => j.worker === a.id && j.status === "running");
+    if (!j || resetting.has(p.id)) continue;
+    notice(j, type, { name: a.name });
+    j.status = "queued";
+    if (!j.candidate) j.interruptions = (j.interruptions || 0) + 1;
+    if (type === "budget") j.quotaWait = true;
+    await reset(p, j);
+  }
+}
 async function reset(p, j) {
   resetting.add(p.id);
   active.get(p.id)?.abort();
@@ -440,7 +475,7 @@ async function action(b) {
           revision,
           githubEnvAvailable: Boolean(process.env.GITHUB_TOKEN?.trim()),
           tail,
-          projects: projects.map(({ githubKey, jobs, ...p }) => ({
+          projects: projectOrder(projects).map(({ githubKey, jobs, ...p }) => ({
             ...p,
             legacyGithub: Boolean(p.github && !githubKey && !p.githubEnv),
             jobs: jobs.map(
@@ -460,6 +495,7 @@ async function action(b) {
           })),
           agents: agents.map(({ key, url, auth, ...a }) => ({
             connected: a.type === "api" || Boolean(auth),
+            capped: Boolean(capUntil(a)),
             ...a,
             hasKey: Boolean(key),
             efforts: effortsFor(a),
@@ -569,6 +605,17 @@ async function action(b) {
       efforts: effortsFor(a),
     };
   }
+  if (b.op === "budget") {
+    const cap = Number(b.cap);
+    check(
+      a && Number.isInteger(cap) && cap >= 1 && cap <= 100,
+      "Допустимо от 1 до 100%",
+    );
+    a.cap = cap;
+    if (a.type === "codex" && cap < 100) await refreshCodex(a);
+    if (!a.quotaError && capUntil(a)) await suspendWorker(a, "budget");
+    return;
+  }
   if (b.op === "toggle") {
     check(a);
     check(
@@ -583,10 +630,76 @@ async function action(b) {
       "Агент назначен рецензентом незавершённых задач",
     );
     a.enabled = !a.enabled;
+    if (!a.enabled) await suspendWorker(a, "pause");
     return;
   }
   const p = projects.find((p) => p.id === b.project);
   check(p);
+  check(
+    !resetting.has(p.id) ||
+      ["repos", "git", "diff", "file", "files", "screen"].includes(b.op),
+    "Дождитесь завершения операции",
+  );
+  if (b.op === "manage") {
+    const name = str(b.name, 60),
+      priority = Number(b.priority);
+    check([-1, 0, 1].includes(priority));
+    Object.assign(p, { name, priority });
+    return;
+  }
+  if (b.op === "routing") {
+    const order = b.order;
+    check(
+      order === null ||
+        (Array.isArray(order) &&
+          order.length &&
+          new Set(order).size === order.length &&
+          order.every(
+            (id) => agents.some((a) => a.id === id) && id !== p.reviewer,
+          )),
+      "Выберите исполнителей без повторений",
+    );
+    p.order = order;
+    p.exact = b.exact === true;
+    return;
+  }
+  if (b.op === "pauseProject") {
+    check(a && typeof b.paused === "boolean");
+    const paused = new Set(p.paused);
+    if (b.paused === true) paused.add(a.id);
+    else paused.delete(a.id);
+    p.paused = [...paused];
+    if (paused.has(a.id)) await suspendWorker(a, "pause", p);
+    return;
+  }
+  if (b.op === "deleteProject") {
+    check(
+      b.confirm === p.name && p.box === "aw-" + p.id,
+      "Введите название проекта",
+    );
+    check(
+      !copying.has(p.id) &&
+        !active.has(p.id) &&
+        !p.jobs.some((j) =>
+          ["queued", "running", "question"].includes(j.status),
+        ),
+      "Сначала остановите задачи проекта и дождитесь завершения копирования",
+    );
+    resetting.add(p.id);
+    try {
+      await docker(["rm", "-f", p.box]);
+      try {
+        await docker(["volume", "rm", p.box]);
+      } catch (e) {
+        await provision(p);
+        throw e;
+      }
+      projects.splice(projects.indexOf(p), 1);
+    } finally {
+      resetting.delete(p.id);
+    }
+    return;
+  }
   if (b.op === "settings") {
     const rules = b.rules ? str(b.rules, 8000) : "",
       test = b.test ? str(b.test, 500) : "";
@@ -596,14 +709,19 @@ async function action(b) {
     );
     check(
       !b.reviewer ||
-        agents.some((r) => r.id === b.reviewer && ready(r) && r.enabled),
+        (agents.some((r) => r.id === b.reviewer && ready(r) && r.enabled) &&
+          (!p.order || p.order.some((id) => id !== b.reviewer))),
       "Выберите активного рецензента",
     );
     Object.assign(p, { rules, test, reviewer: b.reviewer || "" });
     return;
   }
-  if (b.op === "task") {
+  if (b.op === "task" || b.op === "parallel") {
     check(!b.agent || (a?.enabled && ready(a)), "Подключите и включите агента");
+    check(
+      !a || (!p.paused?.includes(a.id) && (!p.order || p.order.includes(a.id))),
+      "Агент недоступен в этом проекте",
+    );
     check(!b.model || a, "Выберите исполнителя для этой модели");
     const model = b.model ? str(b.model, 160) : a?.model || a?.defaultModel;
     const effort = checkEffort(
@@ -622,7 +740,7 @@ async function action(b) {
         "Рецензент отключён",
       );
     }
-    p.jobs.push({
+    const task = {
       id: randomUUID(),
       time: stamp(),
       text: str(b.text, 16000),
@@ -635,7 +753,42 @@ async function action(b) {
       events: [],
       answer: "",
       attempts: 0,
-    });
+    };
+    if (b.op === "parallel") {
+      const id = randomUUID();
+      const { rules, test, reviewer, order, paused, exact, priority } = p;
+      const copy = {
+        rules,
+        test,
+        reviewer,
+        order,
+        paused,
+        exact,
+        priority,
+        id,
+        box: "aw-" + id,
+        name: str(b.name, 60),
+        parent: p.id,
+        jobs: [task],
+      };
+      task.notes =
+        "Independent parallel copy. Check files before work. Keep changes local unless explicitly instructed.";
+      check(!copying.has(p.id), "Копирование уже идёт");
+      copying.add(p.id);
+      try {
+        await provision(copy);
+        await copyWorkspace(p, copy);
+        projects.unshift(copy);
+        return { id };
+      } catch (e) {
+        await docker(["rm", "-f", copy.box]).catch(() => {});
+        await docker(["volume", "rm", copy.box]).catch(() => {});
+        throw e;
+      } finally {
+        copying.delete(p.id);
+      }
+    }
+    p.jobs.push(task);
     return;
   }
   if (["repos", "git", "diff"].includes(b.op)) {
@@ -745,6 +898,7 @@ async function action(b) {
     j.activity?.push({ at: stamp(), title: "Остановлено пользователем" });
     delete j.retryAt;
     j.status = "cancelled";
+    delete j.blocked;
     delete j.quotaWait;
     delete j.waitUntil;
     delete j.candidate;
