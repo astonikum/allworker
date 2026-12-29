@@ -310,7 +310,9 @@ function paint() {
  }</div><footer>Всего${counter(files.length)}</footer>`;
 }
 
-let correction,
+let panes = [],
+  selected = "",
+  correction,
   state = { projects: [], agents: [] },
   p,
   view = "chat",
@@ -323,6 +325,54 @@ let correction,
   timer,
   recording,
   preview;
+const drafts = new Map();
+const threadId = (j) => j.thread || j.id;
+const owner = (id) =>
+  state.projects.find((x) => x.jobs.some((j) => j.id === id));
+const root = (x) => state.projects.find((y) => y.id === x?.parent) || x;
+const group = (x) => state.projects.filter((y) => root(y) === root(x));
+const roots = () => state.projects.filter((x) => root(x) === x);
+function threads(project) {
+  const all = new Map();
+  for (const workspace of group(project))
+    for (const job of workspace.jobs) {
+      const id = threadId(job);
+      if (!all.has(id)) all.set(id, { id, workspace, jobs: [] });
+      all.get(id).jobs.push(job);
+    }
+  return all;
+}
+function selectChat(ids, id, workspace = owner(id) || root(p)) {
+  if (recording || sending)
+    throw Error("Дождитесь окончания записи или отправки");
+  const draft = $("#draft");
+  if (draft) {
+    if (draft.value)
+      drafts.set(draft.dataset.chat, { text: draft.value, mode, correction });
+    else drafts.delete(draft.dataset.chat);
+  }
+  panes = ids;
+  selected = id;
+  p = workspace;
+  const saved = drafts.get(id || p?.id);
+  mode = saved?.mode || "task";
+  correction = saved?.correction;
+  if (draft) draft.value = saved?.text || "";
+  document.body.classList.remove("panel");
+}
+function splitWith(id, workspace = p) {
+  const first =
+    selected ||
+    threadId(workspace.jobs.find(pending) || workspace.jobs.at(-1) || {});
+  if (panes.includes(id) && panes.length === 2) selectChat(panes, id);
+  else if (first && first !== id) selectChat([first, id], id);
+  else {
+    const other = [...threads(workspace).keys()]
+      .reverse()
+      .find((x) => x !== id);
+    selectChat(other ? [id, other] : [id], id);
+  }
+}
 function warn(e) {
   let el = $("[role=alert]");
   (modal.open ? modal : browser.open ? browser : document.body).append(el);
@@ -386,6 +436,8 @@ function popup(title, body, op = "", submit = "Сохранить") {
     const f = e.currentTarget;
     if (!op) return;
     const b = Object.fromEntries(new FormData(f));
+    if (op === "configure") b.caps = sliderValues(f);
+    if (op === "parallel") b.omitCaches = f.elements.omitCaches.checked;
     if (op === "routing") {
       b.order =
         b.policy === "ordered" ? new FormData(f).getAll("executor") : null;
@@ -408,15 +460,29 @@ function popup(title, body, op = "", submit = "Сохранить") {
       modal.close();
       if (op === "deleteProject") {
         localStorage.removeItem("choice:" + b.project);
-        view = "projects";
-        mode = "task";
+        const deleted = state.projects.find((x) => x.id === b.project);
+        if (deleted?.parent) selectChat([], "", root(deleted));
+        else {
+          view = "projects";
+          selectChat([], "", null);
+        }
       }
       if (op === "project" || op === "parallel") {
-        if ($("#draft")) $("#draft").value = "";
-        mode = "task";
         view = "chat";
-        p = { id: result.id };
         side = "queue";
+        state = result.state;
+        if (op === "parallel") {
+          if ($("#draft")?.value === b.text && mode === "task")
+            $("#draft").value = "";
+          const source = state.projects.find((x) => x.id === b.project);
+          if (root(source)?.id !== root(p)?.id) selectChat([], "", source);
+          splitWith(result.thread, source);
+        } else
+          selectChat(
+            [],
+            "",
+            state.projects.find((x) => x.id === result.id),
+          );
         if (innerWidth < 760) document.body.classList.remove("menu");
       }
       if (op === "agent") {
@@ -462,15 +528,31 @@ const timeFormat = new Intl.DateTimeFormat("ru", {
 const time = (t) => timeFormat.format(t);
 async function sync(force = false) {
   const id = ++syncId;
-  const watch =
-    view === "chat" && current?.status === "running" ? current.id : undefined;
-  const next = await api("state", {
-    watch,
-    from: timeline.get(watch)?.length || 0,
-    revision: force ? undefined : state.revision,
+  const live =
+    view === "chat"
+      ? group(p).flatMap((x) =>
+          x.jobs.filter(
+            (j) =>
+              j.status === "running" &&
+              (panes.length ? panes.includes(threadId(j)) : x === p),
+          ),
+        )
+      : [];
+  const cursor = (j) => ({
+    project: owner(j.id).id,
+    watch: j.id,
+    from: timeline.get(j.id)?.length || 0,
   });
+  const [next, second] = await Promise.all([
+    api("state", {
+      ...(live[0] && cursor(live[0])),
+      revision: force ? undefined : state.revision,
+    }),
+    live[1] && api("activity", cursor(live[1])),
+  ]);
   if (id !== syncId) return;
   appendRows(next.tail);
+  appendRows(second?.tail);
   delete next.tail;
   if (!next.projects) {
     if (
@@ -493,11 +575,25 @@ function applyState(next) {
 }
 function render(force = true) {
   const prev = p?.id || sessionStorage.getItem("project");
+  if (!p && prev) {
+    const saved = sessionStorage.getItem("chats");
+    if (saved) [panes, selected] = JSON.parse(saved);
+  }
   p = state.projects.find((x) => x.id === prev) || state.projects[0];
   if (!p && view === "chat") view = "projects";
+  panes = panes.filter((id) => owner(id) && root(owner(id)) === root(p));
+  if (!panes.includes(selected)) selected = panes[0] || "";
+  p = owner(selected) || root(p);
   if (p) sessionStorage.setItem("project", p.id);
+  sessionStorage.setItem("chats", JSON.stringify([panes, selected]));
+  document.body.classList.toggle(
+    "split",
+    view === "chat" && panes.length === 2,
+  );
   current = p?.jobs.find(pending);
-  if (mode === "correct" && current?.id !== correction?.id) {
+  if (selected && current && threadId(current) !== selected)
+    current = undefined;
+  if (mode === "correct" && (!current || current.id !== correction?.id)) {
     warn(Error("Задача изменилась. Выберите режим отправки заново."));
     mode = "expired";
   }
@@ -515,29 +611,44 @@ function render(force = true) {
   const draft = $("#draft"),
     text = draft?.value,
     focus = document.activeElement === draft;
-  const area = $(".feed"),
-    bottom = area ? area.scrollHeight - area.scrollTop - area.clientHeight : 0,
-    top = area?.scrollTop;
+  const feeds = new Map(
+    [...document.querySelectorAll(".feed")].map((el) => [
+      el.dataset.chat,
+      el.scrollHeight - el.scrollTop - el.clientHeight < 60
+        ? Infinity
+        : el.scrollTop,
+    ]),
+  );
+  const sidebar = $("aside")?.scrollTop || 0;
   nav.innerHTML = `<header>${brand}${button("menu", "panel-left", "", "Меню")}</header>
  ${button("projects", "layers", "Все проекты")}${button("agents", "bot", "Агенты")}
  <section><header>Проекты${button("new", "plus", "", "Создать проект")}</header>
- ${state.projects.map((x, i) => `<button data-op="open" data-id="${x.id}" class="${p === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${x.jobs.some((j) => j.status === "running") ? '<b class="dot"></b>' : ""}</button>`).join("")}</section>
+ ${roots()
+   .map(
+     (x, i) =>
+       `<button data-op="open" data-id="${x.id}" class="${root(p) === x && view === "chat" ? "selected" : ""}"><span class="folder c${i % 4}">${icon(["box", "orbit", "component", "hexagon"][i % 4])}</span><span>${esc(x.name)}</span>${group(x).some((y) => y.jobs.some((j) => j.status === "running")) ? '<b class="dot"></b>' : ""}</button>`,
+   )
+   .join("")}</section>
  <footer>${icon("hard-drive")}<span>Личный сервер</span>${themeButton()}${button("lock", "lock-keyhole", "", "Заблокировать")}</footer>`;
   nav.querySelector('[data-op="' + view + '"]')?.classList.add("selected");
-  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(p.name)}</h1>${button("manage", "settings-2", "", "Настройки проекта", p.id)}${button("routing", "workflow", "", "Маршрутизация", p.id)}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
+  main.innerHTML = `<header>${button("menu", "menu", "", "Меню")}${view === "chat" ? `<h1>${esc(root(p).name)}</h1>${button("manage", "settings-2", "", "Настройки проекта", root(p).id)}${button("routing", "workflow", "", "Маршрутизация", root(p).id)}<div class="grow"></div>${button("screen", "monitor", "", "Снимок экрана")}${consoleButton()}${button("git", "git-branch", "Git")}${button("panel", "panel-right", "", "Панель проекта")}` : `<h1>${view === "agents" ? "Агенты" : "Проекты"}</h1><div class="grow"></div>${view === "agents" ? button("add", "plus", "Добавить агента") : button("new", "plus", "Создать проект")}`}</header>${view === "chat" ? chat() : listing()}`;
   if ($("#draft")) {
     for (const el of document.querySelectorAll(".activity[open]")) {
       const list = el.querySelector("ol");
       const pos = scrolls.get(el.dataset.job);
       list.scrollTop = Number.isFinite(pos) ? pos : list.scrollHeight;
     }
-    $("#draft").value = text || "";
+    $("#draft").value = text ?? drafts.get(selected || p.id)?.text ?? "";
     taskModel();
     if (focus) {
       $("#draft").focus();
       $("#draft").setSelectionRange(draft.selectionStart, draft.selectionEnd);
     }
-    $(".feed").scrollTop = bottom < 60 || force ? $(".feed").scrollHeight : top;
+    for (const feed of document.querySelectorAll(".feed")) {
+      const pos = feeds.get(feed.dataset.chat);
+      feed.scrollTop = Number.isFinite(pos) ? pos : feed.scrollHeight;
+    }
+    $("aside").scrollTop = sidebar;
   }
 }
 const calendar = new Intl.DateTimeFormat("ru", {
@@ -548,12 +659,22 @@ function dateTime(ms) {
   if (!Number.isFinite(new Date(ms).getTime())) return "Неизвестно";
   return `<time class="stamp" datetime="${new Date(ms).toISOString()}"><span>${calendar.format(ms)}</span><b>${eventTime.format(ms)}</b></time>`;
 }
-function limits(a) {
+function sliderValues(f) {
+  return Object.fromEntries(
+    [...f.querySelectorAll("input[data-window]")].map((el) => [
+      el.dataset.window,
+      Number(el.value),
+    ]),
+  );
+}
+function limits(a, edits) {
   const q = a.quota;
   if (!q?.windows.length)
     return a.quotaError
       ? '<small class="problem">Квота недоступна</small>'
-      : "";
+      : edits
+        ? "<small>Пороги появятся после получения квот.</small>"
+        : "";
   const labels = {
     five_hour: "5 часов",
     seven_day: "7 дней",
@@ -570,9 +691,11 @@ function limits(a) {
           ? "5 часов"
           : w.minutes === 10080 || w.unit.startsWith("seven_day_")
             ? "7 дней"
-            : w.minutes
-              ? w.minutes + " мин"
-              : "";
+            : w.minutes === 1440
+              ? "24 часа"
+              : w.minutes
+                ? w.minutes + " мин"
+                : "";
       const title =
         w.unit === "codex" && duration ? "" : labels[w.unit] || w.unit;
       const percent =
@@ -588,8 +711,20 @@ function limits(a) {
                 allowed_warning: "Близко к лимиту",
                 rejected: "Лимит исчерпан",
               }[w.status] || "Нет данных";
+      const heading = `<div class="metric"><b>${esc(title || duration)}</b>${title && duration ? fact("clock", "Период", duration) : ""}</div>`;
+      const cap = edits?.[w.key] ?? w.cap ?? 100;
+      if (edits && w.key && (w.used != null || w.limit > 0)) {
+        const used = w.used ?? (100 * (w.limit - w.remaining)) / w.limit;
+        return `<div class="slider">
+          ${heading}
+          <div class="metric"><span>Использовано</span><b>${used.toLocaleString("ru", { maximumFractionDigits: 1 })}%</b></div>
+          <div class="metric"><span>Порог</span><output>${cap}%</output></div>
+          <input type="range" min="1" max="100" step="1" value="${cap}" data-window="${esc(w.key)}" aria-label="${esc([title, duration].filter(Boolean).join(" "))}" aria-valuetext="${cap}%">
+        </div>`;
+      }
       return `<div>
-      <div class="metric"><b>${esc(title || duration)}</b>${title && duration ? fact("clock", "Период", duration) : ""}</div>
+      ${heading}
+      ${cap < 100 ? fact("gauge", "Порог расхода", cap + "%") : ""}
       <div class="metric"><span>${w.remaining != null || w.used != null ? label : "Статус"}</span><strong>${esc(amount)}</strong></div>
       ${Number.isFinite(percent) ? `<progress max="100" value="${Math.max(0, Math.min(100, percent))}" aria-label="${label}"></progress>` : ""}
       ${w.limit != null ? `<div class="metric"><span>Лимит</span><b>${w.limit.toLocaleString("ru")}</b></div>` : ""}
@@ -723,11 +858,13 @@ function bindDefault(a) {
 }
 function configure(a) {
   popup(
-    esc(a.name),
+    "Настройки агента",
     `<input type="hidden" name="agent" value="${a.id}">
+ <div class="agent-name">${bot(a.type)}<b>${esc(a.name)}</b></div>
  <div id="default-picker">${defaultPicker(a)}</div>
  ${a.type !== "claude" && a.connected !== false ? button("catalog", "refresh-cw", a.type === "codex" ? "Обновить модели и квоты" : "Загрузить модели", "Обновить каталог", a.id) : ""}
- <div id="catalog"></div><div id="quota">${limits(a)}</div>
+ <div id="catalog"></div><div id="quota">${limits(a, {})}</div>
+ <p class="hint cap-note">Порог учитывает весь аккаунт. Остановка прерывает попытку и перезапускает контейнер. Между замерами возможен перерасход.</p>
  ${a.type === "api" ? field("key", a.hasKey ? "Новый ключ API" : "Ключ API", "", "password", false) : ""}`,
     "configure",
   );
@@ -826,13 +963,13 @@ function routing(project) {
 }
 function listing() {
   const agents = view === "agents",
-    list = agents ? state.agents : state.projects;
+    list = agents ? state.agents : roots();
   if (!list.length)
     return `<article><h2>${agents ? "Подключите первого агента" : "Создайте первый проект"}</h2></article>`;
   return `<article>${list
     .map((a) => {
       if (!agents) {
-        const tasks = a.jobs.filter(pending);
+        const tasks = group(a).flatMap((x) => x.jobs.filter(pending));
         return `<section class="line project">${icon("box")}${button("open", "", a.name, a.name, a.id)}<div class="grow"></div>${[
           "running",
           "question",
@@ -868,43 +1005,110 @@ function listing() {
       return `<section class="connection"><div class="line">${bot(a.type)}
       <b>${esc(a.name)}</b><div class="grow"></div>
       ${a.type === "api" ? "" : button("access", a.connected ? "log-in" : "", a.connected ? "" : "Войти", a.connected ? "Войти заново" : "Войти", a.id)}
-      ${button("configure", "settings-2", "Модель", "Модели и квоты", a.id)}
-      ${button("budget", "gauge", "", "Порог расхода", a.id)}
+      ${button("configure", "settings-2", "Настройки", "Настройки агента", a.id)}
       ${button("toggle", a.enabled ? "pause" : "play", "", a.enabled ? "Приостановить" : "Включить", a.id)}
     </div>
     <div class="facts">${modelFacts(a.model || a.defaultModel || (a.type === "api" ? "API" : "CLI"), a.effort)}
-      ${a.cap < 100 ? fact("gauge", "Порог расхода", a.cap + "%") : ""}
       <span class="availability ${job ? "running" : status === "Свободен" ? "done" : limited || !a.connected ? "problem" : ""}">${status}</span>
       ${job ? fact("box", "Проект", job.name) : a.until > Date.now() && !a.quota?.windows.some((w) => w.reset === a.until) ? dateTime(a.until) : ""}
     </div>${limits(a)}</section>`;
     })
     .join("")}</article>`;
 }
+let ratio = 50;
+function resizeChats(value) {
+  ratio = Math.max(25, Math.min(75, Math.round(value)));
+  main.style.setProperty("--ratio", ratio + "%");
+  $(".divider")?.setAttribute("aria-valuenow", ratio);
+}
+main.onpointerdown = (e) => {
+  if (!e.target.matches(".divider")) return;
+  const el = e.target;
+  el.setPointerCapture(e.pointerId);
+  el.onpointermove = (event) => {
+    if (!el.hasPointerCapture(event.pointerId)) return;
+    const rect = el.parentElement.getBoundingClientRect();
+    resizeChats(
+      innerWidth <= 760
+        ? (100 * (event.clientY - rect.top)) / rect.height
+        : (100 * (event.clientX - rect.left)) / rect.width,
+    );
+  };
+};
+matchMedia("(max-width:760px)").addEventListener("change", () => {
+  if (panes.length === 2 && view === "chat") render(false);
+});
+function pane(t) {
+  const active = t.id === selected;
+  const title = t.jobs[0].text.replace(/\s+/g, " ").slice(0, 100);
+  return `<section class="pane ${active ? "active" : ""}" data-chat="${t.id}">
+    <div class="pane-bar">
+      <button data-op="focus" data-id="${t.id}" aria-pressed="${active}" title="${esc(title)}">${icon(t.workspace.parent ? "git-fork" : "message-square")}<span>${esc(title)}</span></button>
+      ${t.workspace.parent ? button("deleteProject", "trash-2", "", "Удалить копию", t.workspace.id) : ""}
+      ${panes.length === 2 ? button("maximize", "maximize-2", "", "Развернуть чат", t.id) : ""}
+      ${button("closePane", "x", "", "Закрыть чат", t.id)}
+    </div>
+    <div class="feed" data-chat="${t.id}"><article>${t.jobs.map(message).join("")}</article></div>
+  </section>`;
+}
+function taskPanel(all) {
+  const items = [...all.values()].map((t) => ({
+    ...t,
+    job: t.jobs.find(pending) || t.jobs.at(-1),
+  }));
+  return `<aside><div class="tabs">${button("queue", "list-todo", "Задачи", "Задачи", "", items.filter((t) => pending(t.job)).length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
+    ${panes.length ? button("overview", "messages-square", "Общий чат") : ""}
+    ${
+      ["running", "question", "queued", "failed", "done", "cancelled"]
+        .map((s) => {
+          const rows = items
+            .filter((t) => t.job.status === s)
+            .sort((a, b) => b.job.time - a.job.time);
+          if (!rows.length) return "";
+          return `<h3>${statuses[s]}${counter(rows.length)}</h3>${rows
+            .map(
+              (
+                t,
+              ) => `<div class="task-row ${t.id === selected ? "selected" : panes.includes(t.id) ? "visible" : ""}">
+        <button class="job ${s}" data-op="jump" data-id="${t.id}" aria-pressed="${selected === t.id}">${icon(statusIcon[s])}<span>${esc(t.jobs[0].text.slice(0, 95))}<small>${t.workspace.parent ? icon("git-fork") : ""}${jobAgent(t.job)}${t.jobs.length > 1 ? counter(t.jobs.length) : ""}</small></span></button>
+        ${items.length > 1 && (panes.length < 2 || !panes.includes(t.id)) ? button("split", "columns-2", "", "Открыть рядом", t.id) : ""}
+      </div>`,
+            )
+            .join("")}`;
+        })
+        .join("") || "<p>Задач пока нет</p>"
+    }</aside>`;
+}
 function chat() {
   main.dataset.mode = mode;
   main.dataset.side = side;
-  const list = p.jobs.filter(pending);
-  return `<div class="workspace"><div class="thread"><div class="feed"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2>${state.agents.some((a) => a.connected !== false) ? "" : button("agents", "bot", "Агенты")}`}</article></div>
- <div class="compose"><div class="tabs">${button("task", "list-plus", "Новая задача")}${current ? button("correct", "corner-up-left", "Корректировка") : ""}<div class="grow"></div>${button("parallel", "git-fork", "Параллельно", "Параллельная задача", p.id)}</div>
+  const all = threads(p);
+  const destination =
+    panes.length === 2
+      ? (innerWidth <= 760
+          ? ["В верхний чат", "В нижний чат"]
+          : ["В левый чат", "В правый чат"])[panes.indexOf(selected)]
+      : selected
+        ? "В этот чат"
+        : "Новая задача";
+  const feeds = panes.length
+    ? panes
+        .map((id) => pane(all.get(id)))
+        .join(
+          `<div class="divider" role="separator" aria-label="Размер чатов" aria-valuenow="${ratio}" aria-valuemin="25" aria-valuemax="75" aria-orientation="${innerWidth <= 760 ? "horizontal" : "vertical"}" tabindex="0"></div>`,
+        )
+    : `<div class="feed" data-chat="${p.id}"><article>${p.jobs.length ? p.jobs.map(message).join("") : `<h2>С чего начнём?</h2>${state.agents.some((a) => a.connected !== false) ? "" : button("agents", "bot", "Агенты")}`}</article></div>`;
+  return `<div class="workspace"><div class="thread"><div class="chat-panes">${feeds}</div>
+ <div class="compose"><div class="tabs">${button("task", selected ? "message-square-plus" : "list-plus", destination)}${current ? button("correct", "corner-up-left", "Корректировка") : ""}<div class="grow"></div>${button("parallel", "git-fork", "Параллельно", "Параллельная задача", p.id)}</div>
  ${mode === "correct" ? `<div class="ref">${icon("corner-up-left")}<span>${esc(current.text)}</span></div>` : mode === "expired" ? "<small>Задача завершилась. Выберите режим заново.</small>" : ""}
- <div class="input"><textarea id="draft" rows="2" placeholder="${mode === "task" ? "Опишите задачу…" : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
+ <div class="input"><textarea id="draft" data-chat="${selected || p.id}" rows="2" placeholder="${mode === "task" ? (selected ? "Продолжить задачу…" : "Опишите задачу…") : "Что изменить в текущей задаче?"}"></textarea><footer>${button("upload", "paperclip", "", "Загрузить в проект")}<input hidden type="file" id="file">
  <label class="picker">${icon("shuffle")}<select id="target" aria-label="Исполнитель" ${mode === "correct" ? "disabled" : ""}><option value="">${mode === "correct" ? esc(current?.agent || "Авто") : "Авто"}</option>${state.agents
    .filter((a) => eligible(p, a))
    .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
    .join(
      "",
    )}</select></label><select id="model" aria-label="Модель задачи"></select><label class="picker reasoning" hidden title="Уровень рассуждений">${icon("brain")}<select id="effort" aria-label="Уровень рассуждений"></select></label><div class="grow"></div>${button("voice", recording ? "square" : "mic", "", "Голосовая запись")}${button("send", "arrow-up", "", "Отправить")}</footer></div></div></div>
- <aside><div class="tabs">${button("queue", "list-todo", "Задачи", "Задачи", "", list.length)}${button("files", "folder", "Файлы")}${button("hide", "x", "", "Закрыть")}</div>
- ${
-   ["running", "question", "queued", "failed", "done", "cancelled"]
-     .map((s) => {
-       const items = p.jobs.filter((j) => j.status === s);
-       return items.length
-         ? `<h3>${statuses[s]}${counter(items.length)}</h3>${items.map((j) => `<button class="job ${s}" data-op="jump" data-id="${j.id}">${icon(statusIcon[s])}<span>${esc(j.text.slice(0, 95))}<small>${jobAgent(j)}</small></span></button>`).join("")}`
-         : "";
-     })
-     .join("") || "<p>Задач пока нет</p>"
- }</aside></div>`;
+ ${taskPanel(all)}</div>`;
 }
 function media(s) {
   const names = [
@@ -1039,13 +1243,13 @@ function appendRows(tail) {
   if (!el) return;
   el.querySelector("summary span").textContent = list.length;
   if (!el.open) return;
-  const area = $(".feed");
+  const area = el.closest(".feed");
   const bottom = area.scrollHeight - area.scrollTop - area.clientHeight < 60;
   const ol = el.querySelector("ol");
   const follow = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 48;
   ol.insertAdjacentHTML("beforeend", rows.map(eventRow).join(""));
   if (follow) ol.scrollTop = ol.scrollHeight;
-  if (bottom && current?.id === job) area.scrollTop = area.scrollHeight;
+  if (bottom) area.scrollTop = area.scrollHeight;
 }
 document.addEventListener(
   "toggle",
@@ -1060,10 +1264,12 @@ document.addEventListener(
       ol.innerHTML = list.map(eventRow).join("");
       ol.scrollTop = ol.scrollHeight;
     }
-    const job = p.jobs.find((j) => j.id === id);
+    const workspace = owner(id);
+    const job = workspace?.jobs.find((j) => j.id === id);
     if (job && list.length < job.count) {
       try {
         const { tail } = await api("activity", {
+          project: workspace.id,
           watch: id,
           from: list.length,
         });
@@ -1172,7 +1378,7 @@ async function upload(file) {
 function confirmPause(id, project) {
   const active = state.projects.find(
     (x) =>
-      (!project || x.id === project) &&
+      (!project || root(x).id === project) &&
       x.jobs.some((j) => j.worker === id && j.status === "running"),
   );
   return (
@@ -1196,6 +1402,12 @@ async function click(op, id) {
       "lock",
       "send",
       "parallel",
+      "jump",
+      "focus",
+      "split",
+      "overview",
+      "closePane",
+      "maximize",
     ].includes(op)
   )
     throw Error("Сначала завершите запись");
@@ -1205,23 +1417,13 @@ async function click(op, id) {
       return manage(projectById);
     case "deleteProject":
       return popup(
-        "Удалить проект?",
+        projectById.parent ? "Удалить копию?" : "Удалить проект?",
         projectId(projectById) +
-          `<p>Будут удалены контейнер, файлы и чат. Введите название проекта для подтверждения.</p><b>${esc(projectById.name)}</b>` +
+          `<p>Будут удалены контейнер, файлы и чат. Введите название для подтверждения.</p><b>${esc(projectById.name)}</b>` +
           field("confirm", "Название"),
         "deleteProject",
         "Удалить навсегда",
       );
-    case "budget": {
-      const a = agent(id);
-      return popup(
-        "Порог расхода",
-        `<input type="hidden" name="agent" value="${a.id}"><label>${esc(a.name)}<input type="number" min="1" max="100" step="1" required name="cap" value="${a.cap || 100}"></label>
-      <p class="hint">Процент использованной квоты в каждом окне. При 80% останется около 20% для вас. Учитывается весь аккаунт. Между замерами возможен перерасход. При достижении порога активный контейнер перезапустится.</p>
-      ${a.type !== "codex" ? '<p class="hint">Порог действует только при наличии данных от провайдера.</p>' : ""}`,
-        "budget",
-      );
-    }
     case "routing":
       return routing(projectById);
     case "earlier":
@@ -1253,17 +1455,18 @@ async function click(op, id) {
       return;
     }
     case "parallel": {
-      const name = projectById.name.slice(0, 43) + " (копия)";
+      const source = projectById;
       return popup(
         "Параллельная задача",
         projectId(projectById) +
-          field("name", "Новая копия проекта", name) +
+          `<div class="agent-name">${fact("copy", "Копия файлов", source.name)}</div>` +
           `<label>Исполнитель<select name="agent"><option value="">Авто</option>${state.agents
             .filter((a) => eligible(projectById, a))
             .map((a) => `<option value="${a.id}">${esc(a.name)}</option>`)
             .join("")}</select></label>
         <label>Задача<textarea name="text" required rows="4" maxlength="16000">${esc(mode === "task" && draft && p === projectById ? draft.value : "")}</textarea></label>
-        <p class="hint">Отдельный контейнер и чат. Копируются правила и все файлы, включая скрытые. Подключение GitHub остаётся в исходном проекте. Слияние вручную.</p>`,
+        <label class="exact"><input type="checkbox" name="omitCaches" checked>Пропустить кэши с меткой CACHEDIR.TAG</label>
+        <p class="hint">Чат откроется рядом. Копируются и скрытые файлы. Подключение GitHub остаётся в исходном контейнере. Слияние вручную.</p>`,
         "parallel",
         "Скопировать и запустить",
       );
@@ -1290,17 +1493,17 @@ async function click(op, id) {
       location.reload();
       return;
     case "open":
-      p = state.projects.find((x) => x.id === id);
+      selectChat([], "", projectById);
       side = "queue";
-      mode = "task";
       view = "chat";
-      if (draft) draft.value = "";
       break;
     case "agents":
+      selectChat([], "");
       api("prepareLogin").catch(() => {});
       view = op;
       break;
     case "projects":
+      selectChat([], "");
       view = op;
       break;
     case "queue":
@@ -1335,10 +1538,34 @@ async function click(op, id) {
       reverse = sort === id && !reverse;
       sort = id;
       return paint();
+    case "overview":
+      selectChat([], "");
+      break;
     case "jump":
-      $("#j" + id).scrollIntoView();
-      if (innerWidth < 1000) document.body.classList.remove("panel");
-      return;
+      selectChat(
+        panes.includes(id)
+          ? panes
+          : panes.length === 2
+            ? panes.map((x) => (x === selected ? id : x))
+            : [id],
+        id,
+      );
+      break;
+    case "split":
+      splitWith(id);
+      break;
+    case "focus":
+      if (id === selected) return;
+      selectChat(panes, id);
+      break;
+    case "maximize":
+      selectChat([id], id);
+      break;
+    case "closePane": {
+      const rest = panes.filter((x) => x !== id);
+      selectChat(rest, rest[0] || "");
+      break;
+    }
     case "task":
     case "correct":
       mode = op;
@@ -1357,6 +1584,7 @@ async function click(op, id) {
         throw Error("Выберите доступного агента и уровень рассуждений");
       const text = draft.value;
       const project = p.id;
+      const chatId = selected || p.id;
       sending = true;
       syncId++;
       try {
@@ -1368,11 +1596,13 @@ async function click(op, id) {
             model: $("#model").value,
             effort: $("#target").value ? $("#effort").value : undefined,
             job: correction?.id,
+            thread: selected || undefined,
           },
           true,
         );
         if (p?.id === project && $("#draft")?.value === text) {
           $("#draft").value = "";
+          drafts.delete(chatId);
           mode = "task";
         }
       } finally {
@@ -1407,7 +1637,8 @@ async function click(op, id) {
         };
         $("#default-picker").innerHTML = defaultPicker(updated);
         bindDefault(updated);
-        if (data.quota) $("#quota").innerHTML = limits(updated);
+        if (data.quota)
+          $("#quota").innerHTML = limits(updated, sliderValues(form));
         return;
       }
       $("#models").innerHTML = modelList(data);
@@ -1573,7 +1804,29 @@ async function click(op, id) {
 }
 document.onclick = (e) => {
   const b = e.target.closest("[data-op]");
+  if (
+    !b &&
+    e.target.matches(".pane:not(.active) .feed, .pane:not(.active) article") &&
+    !window.getSelection()?.toString()
+  ) {
+    click("focus", e.target.closest(".pane").dataset.chat).catch(warn);
+    return;
+  }
   if (b) {
+    const pane = b.closest(".pane");
+    if (
+      pane &&
+      pane.dataset.chat !== selected &&
+      ["file", "retry", "cancel", "correct"].includes(b.dataset.op)
+    ) {
+      try {
+        selectChat(panes, pane.dataset.chat);
+        render(false);
+      } catch (e) {
+        warn(e);
+        return;
+      }
+    }
     b.disabled = true;
     click(b.dataset.op, b.dataset.id)
       .catch(warn)
@@ -1581,6 +1834,11 @@ document.onclick = (e) => {
   }
 };
 document.oninput = (e) => {
+  if (e.target.matches("input[data-window]")) {
+    const value = e.target.value + "%";
+    e.target.closest(".slider").querySelector("output").value = value;
+    e.target.setAttribute("aria-valuetext", value);
+  }
   if (e.target.id === "search")
     for (const el of browser.querySelectorAll("button.row"))
       el.hidden = !el.textContent
@@ -1617,6 +1875,25 @@ document.onchange = (e) => {
 };
 document.onkeydown = (e) => {
   if (
+    e.target.matches(".divider") &&
+    [
+      "ArrowRight",
+      "ArrowLeft",
+      "ArrowUp",
+      "ArrowDown",
+      "Home",
+      "End",
+      "Enter",
+    ].includes(e.key)
+  ) {
+    e.preventDefault();
+    resizeChats(
+      { Home: 25, End: 75, Enter: 50 }[e.key] ??
+        ratio + (/Right|Down/.test(e.key) ? 5 : -5),
+    );
+    return;
+  }
+  if (
     e.target.id === "draft" &&
     e.key === "Enter" &&
     !e.shiftKey &&
@@ -1643,7 +1920,10 @@ async function poll() {
   } catch (e) {
     if (!modal.open) warn(e);
   } finally {
-    setTimeout(poll, view === "chat" && current ? 900 : 2300);
+    setTimeout(
+      poll,
+      view === "chat" && (current || panes.length === 2) ? 900 : 2300,
+    );
   }
 }
 poll();

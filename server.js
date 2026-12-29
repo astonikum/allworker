@@ -23,6 +23,9 @@ import {
   copyWorkspace,
   projectOrder,
   capUntil,
+  hasCaps,
+  windowKey,
+  windowCap,
   route,
   execute,
   settings,
@@ -39,6 +42,11 @@ function save() {
   revision++;
 }
 const { projects, agents } = state;
+const rootId = (p) => p.parent || p.id;
+const workspaces = (p) => projects.filter((x) => rootId(x) === rootId(p));
+function configureGroup(p, fields) {
+  for (const x of workspaces(p)) Object.assign(x, fields);
+}
 
 const active = new Map(),
   copying = new Set(),
@@ -162,7 +170,7 @@ async function pollQuotas() {
   }
   setTimeout(
     pollQuotas,
-    agents.some((a) => a.cap < 100 && a.type === "codex") ? 30000 : 120000,
+    agents.some((a) => hasCaps(a) && a.type === "codex") ? 30000 : 120000,
   ).unref();
 }
 void pollQuotas();
@@ -456,6 +464,17 @@ async function reset(p, j) {
     resetting.delete(p.id);
   }
 }
+function publicQuota(a) {
+  if (a.quota)
+    return {
+      ...a.quota,
+      windows: a.quota.windows.map((w) => ({
+        ...w,
+        key: windowKey(w),
+        cap: windowCap(a, w),
+      })),
+    };
+}
 async function action(b) {
   if (b.op === "state" || b.op === "activity") {
     const job =
@@ -497,6 +516,7 @@ async function action(b) {
             connected: a.type === "api" || Boolean(auth),
             capped: Boolean(capUntil(a)),
             ...a,
+            quota: publicQuota(a),
             hasKey: Boolean(key),
             efforts: effortsFor(a),
           })),
@@ -562,11 +582,27 @@ async function action(b) {
     check(a.type !== "api" || model, "Укажите модель");
     const effort = checkEffort(a, model, b.effort);
     check(
-      !projects.some((p) =>
-        p.jobs.some((j) => j.worker === a.id && j.status === "running"),
-      ),
-      "Агент занят",
+      (!b.key &&
+        model === (a.model || "") &&
+        (effort || "") === (a.effort || "")) ||
+        !projects.some((p) =>
+          p.jobs.some((j) => j.worker === a.id && j.status === "running"),
+        ),
+      "Во время работы можно менять только пороги расхода",
     );
+    if (b.caps !== undefined) {
+      const keys = new Set(a.quota?.windows.map(windowKey));
+      check(
+        b.caps &&
+          typeof b.caps === "object" &&
+          !Array.isArray(b.caps) &&
+          Object.entries(b.caps).every(
+            ([key, v]) =>
+              keys.has(key) && Number.isInteger(v) && v >= 1 && v <= 100,
+          ),
+        "Проверьте окна квот и пороги от 1 до 100%",
+      );
+    }
     if (b.key && a.type === "api") {
       a.key = str(b.key, 4096);
       delete a.quota;
@@ -575,6 +611,12 @@ async function action(b) {
     }
     a.model = model;
     a.effort = effort;
+    if (b.caps && Object.keys(b.caps).length) {
+      a.caps = { ...a.caps, ...b.caps };
+      delete a.cap;
+      if (!a.quotaError && capUntil(a)) await suspendWorker(a, "budget");
+      if (a.type === "codex" && hasCaps(a) && ready(a)) await refreshCodex(a);
+    }
     return;
   }
   if (b.op === "catalog") {
@@ -584,7 +626,7 @@ async function action(b) {
       if (a.quotaError) throw Error("Не удалось обновить квоту Codex");
       return {
         models: a.models || [],
-        quota: a.quota,
+        quota: publicQuota(a),
         defaultModel: a.defaultModel,
         efforts: effortsFor(a),
         quotaError: false,
@@ -600,7 +642,7 @@ async function action(b) {
     ];
     return {
       models: a.models,
-      quota: a.quota,
+      quota: publicQuota(a),
       defaultModel: a.defaultModel,
       efforts: effortsFor(a),
     };
@@ -612,6 +654,7 @@ async function action(b) {
       "Допустимо от 1 до 100%",
     );
     a.cap = cap;
+    delete a.caps;
     if (a.type === "codex" && cap < 100) await refreshCodex(a);
     if (!a.quotaError && capUntil(a)) await suspendWorker(a, "budget");
     return;
@@ -644,7 +687,8 @@ async function action(b) {
     const name = str(b.name, 60),
       priority = Number(b.priority);
     check([-1, 0, 1].includes(priority));
-    Object.assign(p, { name, priority });
+    p.name = name;
+    configureGroup(p, { priority });
     return;
   }
   if (b.op === "routing") {
@@ -659,8 +703,7 @@ async function action(b) {
           )),
       "Выберите исполнителей без повторений",
     );
-    p.order = order;
-    p.exact = b.exact === true;
+    configureGroup(p, { order, exact: b.exact === true });
     return;
   }
   if (b.op === "pauseProject") {
@@ -668,11 +711,16 @@ async function action(b) {
     const paused = new Set(p.paused);
     if (b.paused === true) paused.add(a.id);
     else paused.delete(a.id);
-    p.paused = [...paused];
-    if (paused.has(a.id)) await suspendWorker(a, "pause", p);
+    configureGroup(p, { paused: [...paused] });
+    if (paused.has(a.id))
+      for (const x of workspaces(p)) await suspendWorker(a, "pause", x);
     return;
   }
   if (b.op === "deleteProject") {
+    check(
+      !projects.some((x) => x.parent === p.id),
+      "Сначала удалите параллельные копии в панели задач",
+    );
     check(
       b.confirm === p.name && p.box === "aw-" + p.id,
       "Введите название проекта",
@@ -704,7 +752,9 @@ async function action(b) {
     const rules = b.rules ? str(b.rules, 8000) : "",
       test = b.test ? str(b.test, 500) : "";
     check(
-      !active.has(p.id) && !p.jobs.some((j) => j.candidate),
+      workspaces(p).every(
+        (x) => !active.has(x.id) && !x.jobs.some((j) => j.candidate),
+      ),
       "Дождитесь завершения задачи или ревью",
     );
     check(
@@ -713,7 +763,7 @@ async function action(b) {
           (!p.order || p.order.some((id) => id !== b.reviewer))),
       "Выберите активного рецензента",
     );
-    Object.assign(p, { rules, test, reviewer: b.reviewer || "" });
+    configureGroup(p, { rules, test, reviewer: b.reviewer || "" });
     return;
   }
   if (b.op === "task" || b.op === "parallel") {
@@ -756,19 +806,13 @@ async function action(b) {
     };
     if (b.op === "parallel") {
       const id = randomUUID();
-      const { rules, test, reviewer, order, paused, exact, priority } = p;
       const copy = {
-        rules,
-        test,
-        reviewer,
-        order,
-        paused,
-        exact,
-        priority,
         id,
         box: "aw-" + id,
-        name: str(b.name, 60),
-        parent: p.id,
+        name: b.name
+          ? str(b.name, 60)
+          : task.text.replace(/\s+/g, " ").slice(0, 60),
+        parent: rootId(p),
         jobs: [task],
       };
       task.notes =
@@ -776,10 +820,30 @@ async function action(b) {
       check(!copying.has(p.id), "Копирование уже идёт");
       copying.add(p.id);
       try {
-        await provision(copy);
-        await copyWorkspace(p, copy);
+        const image = (
+          await docker([
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.Image}}",
+            p.box,
+          ])
+        ).trim();
+        await provision(copy, image);
+        await copyWorkspace(p, copy, b.omitCaches === true);
+        const { rules, test, reviewer, order, paused, exact, priority } = p;
+        Object.assign(copy, {
+          rules,
+          test,
+          reviewer,
+          order,
+          paused,
+          exact,
+          priority,
+        });
         projects.unshift(copy);
-        return { id };
+        return { id, thread: task.id };
       } catch (e) {
         await docker(["rm", "-f", copy.box]).catch(() => {});
         await docker(["volume", "rm", copy.box]).catch(() => {});
@@ -787,6 +851,13 @@ async function action(b) {
       } finally {
         copying.delete(p.id);
       }
+    }
+    if (b.thread) {
+      check(
+        p.jobs.some((j) => j.id === b.thread && !j.thread),
+        "Чат задачи не найден",
+      );
+      task.thread = b.thread;
     }
     p.jobs.push(task);
     return;

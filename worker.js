@@ -144,7 +144,7 @@ export async function cliRun(
     );
   return stdout;
 }
-export async function provision(p) {
+export async function provision(p, image = "allworker:local") {
   await docker([
     "run",
     "-d",
@@ -169,10 +169,10 @@ export async function provision(p) {
     "ALL",
     "-v",
     p.box + ":/work",
-    "allworker:local",
+    image,
   ]);
 }
-export async function copyWorkspace(source, dest) {
+export async function copyWorkspace(source, dest, omitCaches) {
   await docker([
     ...isolated.slice(0, -1),
     "--network",
@@ -182,29 +182,40 @@ export async function copyWorkspace(source, dest) {
     "-v",
     dest.box + ":/work",
     isolated.at(-1),
-    "sh",
+    "bash",
     "-ec",
-    `du -sk /source > /tmp/size
-    needed=$(cut -f1 /tmp/size)
-    free=$(df -Pk /work | awk 'END {print $4}')
-    test "$free" -gt "$((needed+4194304))" || { echo "Для копии нужно место и 4 ГБ запаса" >&2; exit 1; }
-    cp -a --no-preserve=ownership /source/. /work/`,
+    `set -o pipefail
+    export LC_ALL=C
+    # GNU tar calculates archive size without reading file contents for /dev/null.
+    needed=$(tar "$@" --totals -cf /dev/null -C /source . 2>&1 | awk '/^Total bytes written:/ {print $4}')
+    free=$(df -B1 /work | awk 'END {print $4}')
+    test -n "$needed" && test "$free" -gt "$((needed+4294967296))" || { echo "Для копии нужно место и 4 ГБ запаса" >&2; exit 1; }
+    tar "$@" -cf - -C /source . | tar --no-same-owner -xpf - -C /work`,
+    "copy",
+    ...(omitCaches ? ["--exclude-caches-all", "--warning=no-cachedir"] : []),
   ]);
 }
 
 // A custom cap is based on measured provider windows, never estimated tokens.
+export const windowKey = (w) => w.unit + ":" + (w.minutes || 0);
+export const windowCap = (a, w) =>
+  a.caps?.[windowKey(w)] ??
+  (a.type === "codex" && w.unit !== "codex" ? 100 : (a.cap ?? 100));
+export const hasCaps = (a) =>
+  a.cap < 100 || Object.values(a.caps || {}).some((cap) => cap < 100);
 export function capUntil(a, now = Date.now()) {
-  if (!a.cap || a.cap === 100) return 0;
+  if (!hasCaps(a)) return 0;
   if (a.type === "codex" && (!a.quota || a.quotaError)) return Infinity;
   let until = 0;
   for (const w of a.quota?.windows || []) {
-    if (a.type === "codex" && w.unit !== "codex") continue;
+    const cap = windowCap(a, w);
+    if (cap === 100) continue;
     const used =
       w.used ??
       (w.limit && w.remaining != null
         ? (100 * (w.limit - w.remaining)) / w.limit
         : null);
-    if (used != null && used >= a.cap && (!w.reset || w.reset > now))
+    if (used != null && used >= cap && (!w.reset || w.reset > now))
       until = Math.max(until, w.reset || Infinity);
   }
   return until;
@@ -334,7 +345,13 @@ function progress(job) {
 export function context(p, j, structured = false) {
   const history = p.jobs
     .slice(0, p.jobs.indexOf(j))
-    .filter((x) => x.status === "done" || x.status === "failed")
+    .filter(
+      (x) =>
+        (!j.thread || (x.thread || x.id) === j.thread) &&
+        (x.status === "done" ||
+          x.status === "failed" ||
+          (j.thread && x.status === "cancelled")),
+    )
     .slice(-5)
     .map((x) => [
       x.text.slice(0, 800),
@@ -342,7 +359,7 @@ export function context(p, j, structured = false) {
         ?.filter((e) => e.startsWith("Корректировка"))
         .join("\n")
         .slice(-800),
-      x.status === "failed"
+      x.status === "failed" || x.status === "cancelled"
         ? "Interrupted, unverified: " + progress(x)
         : x.answer.slice(-1600),
     ]);

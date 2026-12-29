@@ -243,3 +243,46 @@ test("per-agent budget keeps the longest depleted window and releases on reset",
     projects[0],
   ]);
 });
+test("window caps follow unit and duration across updates", () => {
+  const windows = [
+    { unit: "codex", minutes: 300, used: 74, reset: 20 },
+    { unit: "codex", minutes: 10080, used: 92, reset: 60 },
+    { unit: "extra", minutes: 300, used: 50, reset: 70 },
+  ];
+  const a = {
+    type: "codex",
+    quota: { windows },
+    caps: { "codex:300": 70, "codex:10080": 95, "extra:300": 80 },
+  };
+  assert.equal(capUntil(a, 10), 20);
+  windows.reverse();
+  assert.equal(capUntil(a, 20), 0);
+  a.caps["codex:10080"] = 90;
+  assert.equal(capUntil(a, 10), 60);
+  a.caps["extra:300"] = 50;
+  assert.equal(capUntil(a, 10), 70);
+});
+test("a reply in an opened chat includes only its own earlier work", () => {
+  const first = { id: "a", text: "goal", status: "done", answer: "result" };
+  const more = {
+    id: "b",
+    thread: "a",
+    text: "followup",
+    status: "done",
+    answer: "update",
+  };
+  const reply = { thread: "a", text: "continue", notes: "" };
+  const prompt = context(
+    {
+      jobs: [
+        first,
+        { ...first, id: "c", text: "other-thread-content" },
+        more,
+        reply,
+      ],
+    },
+    reply,
+  );
+  assert.match(prompt, /goal.*result.*followup.*update/s);
+  assert.doesNotMatch(prompt, /other-thread-content/);
+});

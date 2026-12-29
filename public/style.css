@@ -1184,7 +1184,7 @@ dialog [role="alert"] {
   border-radius: 8px;
 }
 #quota {
-  margin: 12px 0 20px;
+  margin: 12px 0 8px;
 }
 #model {
   max-width: 155px;
@@ -1641,4 +1641,230 @@ form:has([value="ordered"]:checked)
   .connection .line .bot {
     display: none;
   }
+}
+
+.agent-name,
+.task-row,
+.job small,
+.pane-bar,
+.chat-panes {
+  display: flex;
+  align-items: center;
+}
+.agent-name {
+  gap: 10px;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+#quota .limits {
+  grid-template-columns: repeat(auto-fit, minmax(min(172px, 100%), 1fr));
+  gap: 12px;
+  margin: 4px 0 12px;
+}
+#quota .slider {
+  gap: 4px;
+  padding: 10px 14px;
+}
+.slider output {
+  color: var(--blue);
+  font-size: 18px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.slider input {
+  padding: 0;
+  cursor: pointer;
+  accent-color: var(--blue);
+  margin: 0;
+  height: 24px;
+}
+#quota .measured,
+#quota:not(:has(.slider)) + .cap-note {
+  display: none;
+}
+.cap-note {
+  margin: 0 0 10px;
+}
+.task-row {
+  border-radius: 11px;
+  margin: 4px 0;
+  align-items: flex-start;
+}
+.task-row.visible {
+  outline: 1px solid var(--stroke);
+}
+.task-row .job {
+  flex: 1;
+  min-width: 0;
+  justify-content: start;
+  gap: 8px;
+}
+.task-row.selected .job {
+  color: var(--blue);
+  background: transparent;
+}
+.task-row .job > span {
+  min-width: 0;
+}
+.task-row .job small {
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.task-row .job small svg {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+.task-row [data-op="split"] {
+  color: var(--muted);
+  padding: 9px 6px;
+}
+.task-row [data-op="split"]:hover {
+  color: var(--blue);
+}
+[data-op="overview"] {
+  justify-content: start;
+  color: var(--blue);
+  font-size: 14px;
+  margin-top: 12px;
+}
+.chat-panes {
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+.pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.pane-bar {
+  padding: 4px 12px;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+}
+.pane-bar button {
+  padding: 7px;
+  min-width: 0;
+}
+.pane-bar [data-op="focus"] {
+  flex: 1;
+  justify-content: start;
+}
+.pane-bar [data-op="focus"] span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pane.active .pane-bar {
+  color: var(--blue);
+  background: var(--tint);
+}
+.pane-bar [data-op="deleteProject"]:not(:hover) {
+  color: var(--muted);
+}
+.split .feed article {
+  padding: 18px;
+}
+.split .answer,
+.split details,
+.split .meta,
+.split .notices {
+  margin-left: 0;
+}
+.split .compose {
+  padding: 0 16px 16px;
+}
+.split .pane:first-child {
+  flex: 0 0 var(--ratio, 50%);
+}
+.divider {
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(
+    to right,
+    transparent 4px,
+    var(--line) 4px 5px,
+    transparent 5px
+  );
+}
+.divider::after {
+  content: "";
+  width: 3px;
+  height: 38px;
+  border-radius: 4px;
+  background: var(--stroke);
+}
+.divider:hover::after,
+.divider:focus::after {
+  background: var(--blue);
+}
+@media (max-width: 1440px) {
+  .split:not(.menu) nav {
+    display: none;
+  }
+  .split main [data-op="menu"] {
+    display: flex;
+  }
+  .split.menu nav {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: 255px;
+    z-index: 2;
+    box-shadow: 0 0 0 100vw #19193344;
+  }
+}
+@media (max-width: 760px) {
+  .split .chat-panes {
+    flex-direction: column;
+  }
+  .divider {
+    width: auto;
+    height: 9px;
+    cursor: row-resize;
+    background: linear-gradient(
+      to bottom,
+      transparent 4px,
+      var(--line) 4px 5px,
+      transparent 5px
+    );
+  }
+  .divider::after {
+    width: 38px;
+    height: 3px;
+  }
+  .split .pane-bar {
+    padding: 1px 6px;
+  }
+  .split .feed article {
+    padding: 8px 14px;
+  }
+}
+dialog:has(#default-picker) {
+  width: min(520px, 94vw);
+  padding-block: 18px;
+}
+dialog:has(#default-picker) .primary {
+  margin-top: 8px;
+}
+dialog:has(#default-picker) header {
+  margin-bottom: 10px;
+}
+#quota .slider:last-child:nth-child(odd) {
+  grid-column: 1/-1;
+}
+#quota .metric {
+  font-size: 13px;
+}
+#quota .metric b {
+  font-size: 14px;
 }

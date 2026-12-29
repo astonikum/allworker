@@ -232,8 +232,15 @@ test(
     });
     const parallel = (await api("state")).agents.at(-1).id;
     await api("routing", { order: [s.agents[1].id, parallel], exact: true });
+    await docker([
+      "exec",
+      box,
+      "sh",
+      "-ec",
+      "mkdir cache; echo 'Signature: 8a477f597d28d172789f06886806bc55' > cache/CACHEDIR.TAG; touch cache/big .hidden",
+    ]);
     const copy = await api("parallel", {
-      name: "Independent",
+      omitCaches: true,
       text: "COPY",
       agent: parallel,
     });
@@ -247,6 +254,34 @@ test(
     const both = await until((s) => s.projects[0].jobs[0]?.status === "done");
     assert.equal(both.projects[0].id, copy.id);
     assert.equal(both.projects[0].parent, project);
+    assert.equal(both.projects[1].priority, 1);
+    assert.equal(both.projects[0].jobs[0].id, copy.thread);
+    await docker([
+      "exec",
+      "aw-" + copy.id,
+      "sh",
+      "-ec",
+      "test -e .hidden && test ! -e cache",
+    ]);
+    await docker(["exec", box, "test", "-e", "cache/big"]);
+    await assert.rejects(
+      api("task", { thread: copy.thread, text: "wrong workspace" }),
+    );
+    await api("task", {
+      project: copy.id,
+      thread: copy.thread,
+      text: "COPY AGAIN",
+      agent: parallel,
+    });
+    const continued = await until(
+      (x) => x.projects[0].jobs[1]?.status === "done",
+    );
+    assert.equal(continued.projects[0].jobs[1].thread, copy.thread);
+    await api("pauseProject", { agent: parallel, paused: true });
+    assert.ok(
+      (await api("state")).projects.every((x) => x.paused.includes(parallel)),
+    );
+    await api("pauseProject", { agent: parallel, paused: false });
     assert.equal(both.projects[1].jobs[0].status, "running");
     assert.equal(
       (await api("file", { project: copy.id, name: "./output.txt" })).trim(),
@@ -266,17 +301,28 @@ test(
     );
     await api("pauseProject", { agent: s.agents[1].id, paused: false });
     await assert.rejects(api("budget", { agent: parallel, cap: 0 }));
-    await api("budget", { agent: parallel, cap: 80 });
+    const settings = { agent: parallel, model: "test" };
+    await assert.rejects(
+      api("configure", { ...settings, caps: { "requests:0": 101 } }),
+    );
+    await assert.rejects(
+      api("configure", { ...settings, caps: { "other:0": 70 } }),
+    );
+    await api("configure", { ...settings, caps: { "requests:0": 80 } });
     const switched = await until(
       (x) =>
         x.projects[0].jobs[0].worker === s.agents[1].id &&
         x.projects[0].jobs[0].status === "running",
     );
     assert.ok(switched.agents.find((a) => a.id === parallel).capped);
+    assert.equal(
+      switched.agents.find((a) => a.id === parallel).quota.windows[0].cap,
+      80,
+    );
     assert.ok(
       switched.projects[0].jobs[0].notices.some((n) => n.type === "budget"),
     );
-    await api("budget", { agent: parallel, cap: 100 });
+    await api("configure", { ...settings, caps: { "requests:0": 100 } });
     await api("routing", { order: null });
     await api("correct", { job: first.id, text: "CORRECTED" });
     await until((s) => s.projects[0].jobs.every((j) => j.status === "done"));
